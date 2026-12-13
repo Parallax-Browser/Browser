@@ -1,0 +1,9 @@
+miniav (m264, maac, mmp4), CC0. Source: https://github.com/athenedevelop/miniav at commit 46e1ac08f5c0ad65fb86b13c9466c8022a02a1fe.
+Local changes: intra prediction in m264.c falls back to DC when a broken stream asks for neighbours that do not exist.
+mmp4.c: reads the stss sync sample table, mmp4_open_index() for a moov box without the rest of the file, lower sample limit.
+m264.c: pictures above 36864 macroblocks are refused.
+Built with -fwrapv (dequantisation may overflow on broken streams).
+wii/player.c (same problem in wii-port/source/main.c upstream): the ASND callback repeats while the second buffer place is
+empty, so a late call could decode into the buffer being played; three buffers and ASND_TestVoiceBufferReady now.
+The picture queue only uses as many slots as can hold pictures at once (every slot keeps its memory).
+The overlay is uploaded in 32x16 pieces: Dolphin's sampled texture hash misses small changes in one large texture.

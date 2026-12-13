@@ -1,0 +1,16 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head><title>pos</title><style type="text/css">
+body{margin:0;font:13px Arial,sans-serif}
+#c{position:relative;width:300px;height:200px;border:2px solid #000;margin:20px}
+.a1{position:absolute;left:10px;top:20px;width:100px;height:50px;background:#f88}
+.a2{position:absolute;right:10px;bottom:10px;width:80px;height:30px;background:#8f8}
+.a3{position:absolute;left:0;right:0;top:100px;height:20px;background:#88f}
+.rel{position:relative;left:15px;top:5px;background:#ff8}
+.fx{position:fixed;left:400px;top:10px;width:50px;height:50px;background:#f0f}
+.st{position:absolute;background:#0ff}
+</style></head><body>
+<div id="c"><div class="a1">abs1</div><div class="a2">abs2</div><div class="a3">abs3</div></div>
+<p>text with <span class="rel">relative span</span> inside</p>
+<div class="fx">fx</div><div>before<span class="st">static pos abs</span>after</div>
+<div style="overflow:hidden;width:100px;height:30px;border:1px solid">overflow hidden text that is long and clipped by the box</div>
+</body></html>

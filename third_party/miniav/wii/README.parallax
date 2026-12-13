@@ -1,0 +1,3 @@
+player.c, yuv.h, vsync.h, audio_mix.h: the Wii player of miniav (wii-port/, CC0 1.0, see LICENSE).
+player.c is its main.c turned into a function the browser calls: own video setup and main() replaced by wii_play(),
+B stops, A pauses, messages go to the system log. Kept otherwise, so later upstream changes can be carried over.

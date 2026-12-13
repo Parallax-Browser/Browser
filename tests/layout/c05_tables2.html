@@ -1,0 +1,20 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head><title>tables2</title><style type="text/css">
+body{margin:8px;font:14px Arial,sans-serif}
+table{margin-bottom:10px}td,th{border:1px solid #888;padding:3px}
+.c{border-collapse:collapse}.c td,.c th{border:2px solid #00f}
+.sp{border-spacing:8px 4px}
+.w td{white-space:nowrap}
+</style></head><body>
+<table class="c"><tr><th>A<th>B<th>C<tr><td>1<td colspan="2">22<tr><td rowspan="2">3<td>4<td>5<tr><td>6<td>7</table>
+<table class="sp"><tr><td>x<td>y<tr><td>z<td>w</table>
+<table style="width:400px"><tr><td style="width:100px">w100<td>auto<td style="width:20%">20%</table>
+<table border="1" width="200"><tr><td>a very long cell content that must wrap inside the table cell width<td>b</table>
+<table class="w"><tr><td>nowrap cell with a long text<td>b</table>
+<table><tr><td><table border="1"><tr><td>nested<td>tables</table><td>outer</table>
+<table style="height:100px;width:150px;border:3px solid red"><tr><td>tall</table>
+<table><caption>Top caption</caption><tr><td>cell</table>
+<table><tr><td style="vertical-align:top;height:60px">top<td style="vertical-align:bottom">bottom<td style="vertical-align:middle">middle<td style="vertical-align:baseline">baseline</table>
+<table width="100%"><colgroup><col width="100"><col width="50%"></colgroup><tr><td>c1<td>c2<td>c3</table>
+<table cellpadding="10" cellspacing="5" bgcolor="#eeeeff" border="0"><tr><td bgcolor="#ffeeee">pad<td>space</table>
+</body></html>

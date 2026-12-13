@@ -1,0 +1,24 @@
+<!DOCTYPE html><style>
+body{margin:0;font-size:16px;line-height:20px} .f{display:flex;margin-bottom:4px;width:600px} .f>div{height:20px}
+.a>div{width:100px} .g>div{flex:1} .h>div{flex-grow:1;width:50px} .h>div+div{flex-grow:3}
+</style>
+<div class="f a"><div></div><div></div></div>
+<div class="f g"><div></div><div></div><div></div></div>
+<div class="f h"><div></div><div></div></div>
+<div class="f a" style="justify-content:space-between"><div></div><div></div><div></div></div>
+<div class="f a" style="justify-content:center;gap:10px"><div></div><div></div></div>
+<div class="f a" style="justify-content:flex-end"><div></div><div></div></div>
+<div class="f" style="align-items:center;height:60px"><div style="width:50px"></div><div style="width:50px;margin-left:auto"></div></div>
+<div class="f" style="height:60px"><div style="height:auto;width:50px"></div><div style="width:50px;align-self:flex-end"></div></div>
+<div class="f" style="flex-wrap:wrap;gap:4px 8px"><div style="width:250px"></div><div style="width:250px"></div><div style="width:250px"></div></div>
+<div class="f"><div style="width:500px"></div><div style="width:500px"></div></div>
+<div class="f"><div>Hallo Welt</div><div style="flex:1">x</div><div>rechts</div></div>
+<div class="f" style="flex-direction:column;height:200px"><div></div><div style="flex:1"></div><div></div></div>
+<div class="f" style="flex-direction:column;align-items:center"><div style="width:80px"></div><div style="height:auto">mitte</div></div>
+<div class="f" style="flex-direction:row-reverse"><div style="width:30px"></div><div style="width:40px"></div></div>
+<div class="f"><div style="order:2;width:30px"></div><div style="width:40px"></div></div>
+<div class="f" style="flex-direction:column;min-height:100px;justify-content:center"><div></div></div>
+<div style="display:flex;justify-content:center"><div style="display:flex;flex-direction:column;width:200px;padding:5px;border:1px solid"><span>eins</span><span>zwei</span></div></div>
+<div style="display:inline-flex;gap:5px"><div style="width:20px;height:20px"></div><div style="width:20px;height:20px"></div></div>
+<div class="f"><div style="flex:0 0 33%"></div><div style="flex:1 1 0;min-width:0;overflow:hidden;white-space:nowrap">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</div></div>
+<div style="display:contents"><div style="height:5px"></div></div>

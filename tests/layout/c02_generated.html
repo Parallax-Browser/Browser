@@ -1,0 +1,19 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head><title>gen</title><style type="text/css">
+body{margin:10px;font:15px/1.2 Arial,sans-serif;counter-reset:chap}
+h2:before{counter-increment:chap;content:"Chapter " counter(chap) ": "}
+h2{counter-reset:sec;margin:10px 0}
+h3:before{counter-increment:sec;content:counter(chap) "." counter(sec) " "}
+h3{margin:5px 0;font-size:15px}
+.q:before{content:open-quote}.q:after{content:close-quote}
+q{quotes:"<" ">"}
+.a:after{content:" [" attr(title) "]"}
+.blk:before{content:"block";display:block;background:#fcc}
+.fl:before{content:"fl";float:left;width:30px;background:#cfc}
+ol.c{counter-reset:item;list-style:none;padding-left:20px}ol.c li{counter-increment:item}ol.c li:before{content:counter(item,upper-roman) ") "}
+</style></head><body>
+<h2>First</h2><h3>sub a</h3><h3>sub b</h3><h2>Second</h2><h3>sub c</h3>
+<p class="q">quoted text</p><p>He said <q>hello <q>nested</q></q> ok</p>
+<p class="a" title="tip">with attr</p><p class="blk">after block</p><p class="fl">float gen</p>
+<ol class="c"><li>one</li><li>two</li><li>three</li></ol>
+</body></html>

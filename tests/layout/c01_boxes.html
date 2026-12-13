@@ -1,0 +1,24 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head><title>boxes</title><style type="text/css">
+body{margin:0;font:14px/1.3 Arial,sans-serif}
+.w50{width:50%;background:#eee}.w200{width:200px;background:#ddd;margin:10px auto}
+.minmax{min-width:300px;max-width:200px;background:#cde}
+.pct{width:40%;padding:5%;border:2px solid #333;margin:3% 1%}
+.h100{height:100px;background:#fed}.hp{height:50%;background:#def}
+.inb{display:inline-block;width:80px;height:40px;background:#ace;margin:3px;vertical-align:top}
+.inb2{display:inline-block;width:60px;background:#eca;margin:3px}
+.nest{padding:10px;background:#cfc}.nest>div{padding:10px;background:#9f9}.nest>div>div{padding:10px;background:#6c6}
+.ov1{overflow:auto;height:40px;width:120px;background:#ffe}
+.vis{visibility:hidden;height:20px}
+.none{display:none}
+.bsz{width:200px;padding:20px;border:5px solid #000;background:#ccc}
+</style></head><body>
+<div class="w50">50%</div><div class="w200">200 auto</div><div class="minmax">minmax</div>
+<div class="pct">pct padding</div>
+<div class="h100">h100<div class="hp">hp inside</div></div>
+<div><span class="inb">a</span><span class="inb2">b b b</span><span class="inb">c</span> text after <span class="inb2">x<br>y</span></div>
+<div class="nest"><div><div>deep</div></div></div>
+<div class="ov1">overflow auto with long long content that exceeds the box width and height for sure yes</div>
+<div class="vis">invisible</div><div class="none">gone</div><div class="bsz">content-box</div>
+<p>after</p>
+</body></html>

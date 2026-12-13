@@ -1,0 +1,12 @@
+<!DOCTYPE html><style>
+:root{--w:120px;--pad:4px 8px;--c:#c00;--nest:var(--w);--half:calc(var(--w) / 2)}
+body{margin:0;font-size:16px} div{height:10px;margin:1px}
+#a{width:var(--w)} #b{width:var(--missing, 33px)} #c{width:var(--nest)} #d{width:var(--half)} #e{padding:var(--pad);width:var(--w)}
+#f{width:calc(100% - 50px)} #g{width:calc(2em + 10px)} #h{width:min(300px, 50%)} #i{width:max(300px, 10%)} #j{width:clamp(100px, 50%, 200px)}
+.s{--w:44px} .s div{width:var(--w)} #k{margin-left:calc(var(--w) * -1 + 200px);width:10px} #l{width:calc((10px + 5px) * 3)}
+#m{font-size:calc(1rem + 4px);width:2em} #n{border:solid var(--c);border-width:calc(1px * 3);width:var(--w)} #o{width:var(--undef)}
+#cy{--a:var(--b);--b:var(--a);width:var(--a, 17px)}
+#p{height:calc(5px + 5px);width:calc(100%/4)}
+</style><div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div><div id=f></div><div id=g></div><div id=h></div><div id=i></div><div id=j></div>
+<div class=s style="height:auto"><div></div></div><div id=k></div><div id=l></div><div id=m></div><div id=n></div><div id=o></div><div id=cy></div><div id=p></div>
+<div style="--z:21px;width:var(--z)"></div>
