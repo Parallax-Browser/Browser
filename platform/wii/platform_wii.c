@@ -2,6 +2,7 @@
 #include "wii.h"
 #include <gccore.h>
 #include <network.h>
+#include <wiiupdate.h>
 #include <ogc/cond.h>
 #include <ogc/mutex.h>
 #include <errno.h>
@@ -67,7 +68,7 @@ struct plat_socket { s32 fd; };
 static int net_up(void) {
     static int state; int ok;
     LWP_MutexLock(g_netmu);
-    if (!state) { s32 r; int tries = 0; while ((r = net_init()) == -EAGAIN && tries++ < 100) usleep(100000); state = r < 0 ? 0 : 1; if (r < 0) SYS_Report("[parallax] network: net_init failed %d\n", (int)r); }
+    if (!state) { s32 r; int tries = 0; WIIUPDATE_Wait(-1); /* libwiiupdate's check brings the network up too: not at the same time */ while ((r = net_init()) == -EAGAIN && tries++ < 100) usleep(100000); state = r < 0 ? 0 : 1; if (r < 0) SYS_Report("[parallax] network: net_init failed %d\n", (int)r); }
     ok = state; LWP_MutexUnlock(g_netmu); return ok;
 }
 plat_socket *plat_socket_open(const char *host, uint16_t port) {

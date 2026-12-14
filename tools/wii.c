@@ -9,6 +9,9 @@
 #include <unistd.h>
 #include <ogc/mutex.h>
 #include <wiiuse/wpad.h>
+#include <input_wii.h>
+#include <wiiosk.h>
+#include <wiiupdate.h>
 #include <fat.h>
 #include <sys/stat.h>
 #include <ogc/lwp_watchdog.h>
@@ -19,6 +22,15 @@
 
 #define STACK (1u << 20)
 #define DIR_SD "sd:/parallax"
+#ifndef APP_VERSION
+#define APP_VERSION "0"
+#endif
+#ifndef UPDATE_OWNER
+#define UPDATE_OWNER "Parallax-Browser"
+#endif
+#ifndef UPDATE_REPO
+#define UPDATE_REPO "Browser"
+#endif
 static GXRModeObj *mode;
 static uint32_t *xfb[2];
 static int cur, sd, quit_wanted;
@@ -47,8 +59,8 @@ static void *ui_thread(void *unused) {
     (void)unused; int W = mode->fbWidth, H = mode->xfbHeight, px = -1, py = 0;
     while (!ui.stop) {
         if (ui.pause) { ui.paused = 1; VIDEO_WaitVSync(); continue; }
-        ui.paused = 0; WPAD_ScanPads(); PAD_ScanPads();
-        u32 down = WPAD_ButtonsDown(0), held = WPAD_ButtonsHeld(0); u16 gd = PAD_ButtonsDown(0), gh = PAD_ButtonsHeld(0);
+        ui.paused = 0; INPUT_Update();
+        u32 down = INPUT_ButtonsDown(), held = INPUT_ButtonsHeld(); u16 gd = PAD_ButtonsDown(0), gh = PAD_ButtonsHeld(0);
         int ox = px, oy = py; read_pointer(W, H, &px, &py); int moved = px != ox || (px >= 0 && py != oy);
         LWP_MutexLock(ui.lock);
         ui.down |= down; ui.gdown |= gd; ui.held = held; ui.gheld = gh; ui.px = px; ui.py = py;
@@ -74,21 +86,35 @@ static void present(int w, int h, int px, int py) {
     VIDEO_SetNextFramebuffer(out); VIDEO_Flush(); VIDEO_WaitVSync();
 }
 
+/* Text entry for the UI: libwiiosk's keyboard takes over the screen until OK or Cancel, then puts the page back. */
+static int osk_prompt(void *ctx, const char *title, const char *initial, char *out, size_t cap) {
+    (void)ctx;
+    osk_config cfg; memset(&cfg, 0, sizeof cfg);
+    cfg.title = title; cfg.initial = initial; cfg.max_chars = 1024; cfg.layout = OSK_SystemLayout();
+    cfg.flags = OSK_FLAG_NO_DICTIONARY; cfg.theme = OSK_DefaultTheme();
+    ui_suspend(1);
+    osk_status st = OSK_Prompt(&cfg, mode, xfb[cur], out, cap);
+    WPAD_SetVRes(WPAD_CHAN_0, mode->fbWidth, mode->xfbHeight);
+    for (int i = 0; i < 60; i++) { INPUT_Update(); if (!INPUT_ButtonsHeld() && !PAD_ButtonsHeld(0)) break; VIDEO_WaitVSync(); }
+    LWP_MutexLock(ui.lock); ui.down = 0; ui.gdown = 0; LWP_MutexUnlock(ui.lock);
+    ui_suspend(0);
+    return st == OSK_STATUS_DONE;
+}
 static void settings_load(wui_settings *s) {
-    memset(s, 0, sizeof *s); s->js = 1; s->images = 1;
+    memset(s, 0, sizeof *s); s->js = 1; s->images = 1; s->updates = 1;
     FILE *f = sd ? fopen(DIR_SD "/settings.txt", "r") : 0; if (!f) return;
     char k[32]; int v;
     while (fscanf(f, " %31[a-z_]=%d", k, &v) == 2) {
         if (!strcmp(k, "opera_ua")) s->opera_ua = v != 0; else if (!strcmp(k, "js")) s->js = v != 0;
         else if (!strcmp(k, "images")) s->images = v != 0; else if (!strcmp(k, "stats")) s->stats = v != 0;
-        else if (!strcmp(k, "welcomed")) s->welcomed = v != 0;
+        else if (!strcmp(k, "welcomed")) s->welcomed = v != 0; else if (!strcmp(k, "updates")) s->updates = v != 0;
     }
     fclose(f);
 }
 static void settings_save(const wui_settings *s) {
     if (!sd) return; mkdir(DIR_SD, 0777);
     FILE *f = fopen(DIR_SD "/settings.txt", "w"); if (!f) return;
-    fprintf(f, "opera_ua=%d\njs=%d\nimages=%d\nstats=%d\nwelcomed=%d\n", s->opera_ua, s->js, s->images, s->stats, s->welcomed); fclose(f);
+    fprintf(f, "opera_ua=%d\njs=%d\nimages=%d\nstats=%d\nwelcomed=%d\nupdates=%d\n", s->opera_ua, s->js, s->images, s->stats, s->welcomed, s->updates); fclose(f);
 }
 static void seed(void) {
     unsigned char b[32]; if (!sd) return;
@@ -157,8 +183,8 @@ static void *film_thread(void *unused) {
     int W = mode->fbWidth, H = mode->xfbHeight, bar_x = (W - BAR_W) / 2, bar_y = H - BAR_H - 20, px = -1, py = 0, last_second = -1, last_state = -1;
     uint64_t show_until = ticks_to_millisecs(gettime()) + 4000;
     for (;;) {
-        WPAD_ScanPads(); PAD_ScanPads();
-        u32 down = WPAD_ButtonsDown(0); u16 gd = PAD_ButtonsDown(0); int ox = px, oy = py; read_pointer(W, H, &px, &py);
+        INPUT_Update();
+        u32 down = INPUT_ButtonsDown(); u16 gd = PAD_ButtonsDown(0); int ox = px, oy = py; read_pointer(W, H, &px, &py);
         uint64_t now = ticks_to_millisecs(gettime()); int pressed = down || gd, moved = px != ox || py != oy, toggled = 0;
         if (pressed || moved) show_until = now + 3000;
         if ((down & (WPAD_BUTTON_B | WPAD_BUTTON_HOME)) || (gd & (PAD_BUTTON_B | PAD_BUTTON_START))) break;
@@ -246,9 +272,11 @@ static void *run(void *unused) {
     sd = fatInitDefault(); seed();
     wui_settings set; settings_load(&set);
     wui *u = wui_new(W, H, &set, settings_save, yield, 0); if (!u) { SYS_Report("[parallax] out of memory\n"); return 0; }
+    wui_set_prompt(u, osk_prompt, 0);
+    if (set.updates && WIIUPDATE_Start(UPDATE_OWNER, UPDATE_REPO, APP_VERSION) != 0) SYS_Report("[parallax] update check not started\n");
     FILE *f = sd ? fopen(DIR_SD "/index.html", "rb") : 0;
     if (f) { fclose(f); wui_open(u, DIR_SD "/index.html"); } else wui_open(u, 0);
-    int px = -1, py = 0, frames = 0; uint64_t last = ticks_to_millisecs(gettime());
+    int px = -1, py = 0, frames = 0, pop_open = 0; uint64_t last = ticks_to_millisecs(gettime());
     if (LWP_MutexInit(&ui.lock, false) < 0 || LWP_CreateThread(&ui.thread, ui_thread, 0, 0, 32 * 1024, 80) < 0) return 0;
     while (film.on || (!wui_quit(u) && !quit_wanted)) {
         if (film.on) {
@@ -262,6 +290,15 @@ static void *run(void *unused) {
         int nx = ui.px, ny = ui.py;
         LWP_MutexUnlock(ui.lock);
         if ((down & WPAD_BUTTON_HOME) || (gd & PAD_BUTTON_START)) break;
+        {   /* a newer release was found: libwiiupdate runs the popup, the page gets no buttons while it is open */
+            wiiupdate_popup pop; u32 pb = (down & (WPAD_BUTTON_A | WPAD_BUTTON_B)) | ((gd & PAD_BUTTON_A) ? WPAD_BUTTON_A : 0) | ((gd & PAD_BUTTON_B) ? WPAD_BUTTON_B : 0);
+            int pr = WIIUPDATE_Popup(pb, &pop);
+            if (pr == WIIUPDATE_POPUP_EXIT) break;
+            int swallow = pop_open || pr == WIIUPDATE_POPUP_OPEN;   /* the press that closes the popup must not reach the page either */
+            pop_open = pr == WIIUPDATE_POPUP_OPEN;
+            if (pop_open) { wui_popup p = { pop.title, pop.text, pop.detail, pop.hint, pop.progress }; wui_set_popup(u, &p); } else wui_set_popup(u, 0);
+            if (swallow) { down = 0; gd = 0; held = 0; gh = 0; }
+        }
         int moved = nx != px || (nx >= 0 && ny != py); px = nx; py = ny; wui_pointer(u, px, py);
         if (ui.hand != wui_over_link(u)) { ui.hand = wui_over_link(u); ui.dirty = 1; }
         if (moved && px >= 0) { int pos[2] = { px, py }; plat_wii_stir(pos, sizeof pos); }
@@ -295,8 +332,10 @@ static void *run(void *unused) {
     wui_free(u); return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 0 && argv && argv[0]) WIIUPDATE_SetAppPath(argv[0]);
     VIDEO_Init(); WPAD_Init(); PAD_Init();
+    if (INPUT_Init() < 0) SYS_Report("[parallax] libwiiinput init failed\n");
     mode = VIDEO_GetPreferredMode(0);
     for (int i = 0; i < 2; i++) xfb[i] = MEM_K0_TO_K1(SYS_AllocateFramebuffer(mode));
     VIDEO_Configure(mode); VIDEO_ClearFrameBuffer(mode, xfb[0], COLOR_BLACK); VIDEO_SetNextFramebuffer(xfb[0]); VIDEO_SetBlack(false); VIDEO_Flush(); VIDEO_WaitVSync();
