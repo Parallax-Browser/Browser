@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <ogc/mutex.h>
 #include <wiiuse/wpad.h>
+#include <input_wii.h>
 #include <fat.h>
 #include <sys/stat.h>
 #include <ogc/lwp_watchdog.h>
@@ -47,8 +48,8 @@ static void *ui_thread(void *unused) {
     (void)unused; int W = mode->fbWidth, H = mode->xfbHeight, px = -1, py = 0;
     while (!ui.stop) {
         if (ui.pause) { ui.paused = 1; VIDEO_WaitVSync(); continue; }
-        ui.paused = 0; WPAD_ScanPads(); PAD_ScanPads();
-        u32 down = WPAD_ButtonsDown(0), held = WPAD_ButtonsHeld(0); u16 gd = PAD_ButtonsDown(0), gh = PAD_ButtonsHeld(0);
+        ui.paused = 0; INPUT_Update();
+        u32 down = INPUT_ButtonsDown(), held = INPUT_ButtonsHeld(); u16 gd = PAD_ButtonsDown(0), gh = PAD_ButtonsHeld(0);
         int ox = px, oy = py; read_pointer(W, H, &px, &py); int moved = px != ox || (px >= 0 && py != oy);
         LWP_MutexLock(ui.lock);
         ui.down |= down; ui.gdown |= gd; ui.held = held; ui.gheld = gh; ui.px = px; ui.py = py;
@@ -157,8 +158,8 @@ static void *film_thread(void *unused) {
     int W = mode->fbWidth, H = mode->xfbHeight, bar_x = (W - BAR_W) / 2, bar_y = H - BAR_H - 20, px = -1, py = 0, last_second = -1, last_state = -1;
     uint64_t show_until = ticks_to_millisecs(gettime()) + 4000;
     for (;;) {
-        WPAD_ScanPads(); PAD_ScanPads();
-        u32 down = WPAD_ButtonsDown(0); u16 gd = PAD_ButtonsDown(0); int ox = px, oy = py; read_pointer(W, H, &px, &py);
+        INPUT_Update();
+        u32 down = INPUT_ButtonsDown(); u16 gd = PAD_ButtonsDown(0); int ox = px, oy = py; read_pointer(W, H, &px, &py);
         uint64_t now = ticks_to_millisecs(gettime()); int pressed = down || gd, moved = px != ox || py != oy, toggled = 0;
         if (pressed || moved) show_until = now + 3000;
         if ((down & (WPAD_BUTTON_B | WPAD_BUTTON_HOME)) || (gd & (PAD_BUTTON_B | PAD_BUTTON_START))) break;
@@ -297,6 +298,7 @@ static void *run(void *unused) {
 
 int main(void) {
     VIDEO_Init(); WPAD_Init(); PAD_Init();
+    if (INPUT_Init() < 0) SYS_Report("[parallax] libwiiinput init failed\n");
     mode = VIDEO_GetPreferredMode(0);
     for (int i = 0; i < 2; i++) xfb[i] = MEM_K0_TO_K1(SYS_AllocateFramebuffer(mode));
     VIDEO_Configure(mode); VIDEO_ClearFrameBuffer(mode, xfb[0], COLOR_BLACK); VIDEO_SetNextFramebuffer(xfb[0]); VIDEO_SetBlack(false); VIDEO_Flush(); VIDEO_WaitVSync();

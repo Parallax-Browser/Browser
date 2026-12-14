@@ -1,4 +1,7 @@
 DEVKITPRO ?= /opt/devkitpro
+ifeq ($(wildcard third_party/libwiiinput/include),)
+$(error libwiiinput, libwiiupdate and libwiiosk are git submodules: run 'git submodule update --init')
+endif
 CC := $(DEVKITPRO)/devkitPPC/bin/powerpc-eabi-gcc
 ELF2DOL := $(DEVKITPRO)/tools/bin/elf2dol
 CACERT ?= /etc/ssl/certs/ca-certificates.crt
@@ -7,16 +10,25 @@ MACH := -mrvl -mcpu=750 -meabi -mhard-float
 DEFS := -DDISABLE_GPU -D_GNU_SOURCE -DPLAT_CA_EMBEDDED -DPLAT_NO_TLS -DCO_STACK="(128u<<10)" -DJS_STACK_ROOM="(768u<<10)" \
 	-DMBEDTLS_USER_CONFIG_FILE='"parallax_mbedtls.h"'
 CFLAGS := -std=gnu11 -O2 $(MACH) $(DEFS) -ffunction-sections -fdata-sections -fwrapv -Iplatform/wii/compat -Iplatform/wii \
-	-Ithird_party/mbedtls/include -I$(DEVKITPRO)/libogc/include -Ithird_party/miniav/include -Ithird_party/miniav/src
-LIBS := -L$(DEVKITPRO)/libogc/lib/wii -lwiiuse -lbte -lfat -lasnd -logc -lm
+	-Ithird_party/mbedtls/include -I$(DEVKITPRO)/libogc/include -Ithird_party/miniav/include -Ithird_party/miniav/src \
+	-Ithird_party/libwiiinput/include -Ithird_party/libwiiupdate/include -Ithird_party/libwiiosk/include
+LIBS := -Lthird_party/libwiiupdate/lib -Lthird_party/libwiiosk/lib -L$(DEVKITPRO)/libogc/lib/wii -lwiiupdate -lwiiosk -lwiikeyboard -lwiiuse -lbte -lfat -lasnd -logc -lm
 ENGINE := $(filter-out platform/posix.c,$(filter %.c,$(shell sed -n 's/^SRC = //p' Makefile)))
 MBEDTLS := $(wildcard third_party/mbedtls/library/*.c)
 MINIAV := $(addprefix third_party/miniav/src/,m264.c maac.c mmp4.c cabac.c cabac_tables.c) third_party/miniav/wii/player.c
-SRC := platform/wii/platform_wii.c platform/tls_mbedtls.c media/media_none.c $(ENGINE) tools/wii.c tools/wii_ui.c tools/wii_stream.c $(MBEDTLS) $(MINIAV)
+INPUT_SRC := $(wildcard third_party/libwiiinput/source/*.c)
+# libwiiinput's headers rely on libogc's full umbrella header (lwp_node via wiiuse.h)
+$(BUILD)/third_party/libwiiinput/%.o: CFLAGS += -include gccore.h
+SRC := $(INPUT_SRC) platform/wii/platform_wii.c platform/tls_mbedtls.c media/media_none.c $(ENGINE) tools/wii.c tools/wii_ui.c tools/wii_stream.c $(MBEDTLS) $(MINIAV)
 OBJ := $(SRC:%.c=$(BUILD)/%.o) $(BUILD)/platform/wii/context.o $(BUILD)/cacert.o
 
 $(BUILD)/parallax.dol: $(BUILD)/parallax.elf ; $(ELF2DOL) $< $@
-$(BUILD)/parallax.elf: $(OBJ)
+WIIUPDATE_LIB := third_party/libwiiupdate/lib/libwiiupdate.a
+WIIOSK_LIB := third_party/libwiiosk/lib/libwiiosk.a
+libs: $(WIIUPDATE_LIB) $(WIIOSK_LIB)
+$(WIIUPDATE_LIB): ; $(MAKE) -C third_party/libwiiupdate DEVKITPPC=$(DEVKITPRO)/devkitPPC
+$(WIIOSK_LIB): ; $(MAKE) -C third_party/libwiiosk DEVKITPPC=$(DEVKITPRO)/devkitPPC
+$(BUILD)/parallax.elf: $(OBJ) $(WIIUPDATE_LIB) $(WIIOSK_LIB)
 	$(CC) $(MACH) $(OBJ) $(LIBS) -Wl,--gc-sections -o $@
 	@if $(DEVKITPRO)/devkitPPC/bin/powerpc-eabi-readelf -S $@ | grep -qE "\.t(bss|data)"; then echo "error: thread-local storage in $@ (use PLAT_TL)"; rm -f $@; exit 1; fi
 $(BUILD)/third_party/miniav/%.o: CFLAGS += -O3 -mmultiple -frename-registers -funroll-loops -w

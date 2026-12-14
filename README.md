@@ -40,6 +40,9 @@ You need a C compiler, make, Python 3 and SDL2. mbedTLS is needed for HTTPS, FFm
 
 You need [devkitPPC](https://devkitpro.org/) with libogc.
 
+libwiiinput, libwiiupdate and libwiiosk are git submodules under `third_party/`:
+
+    git submodule update --init
     make -f Makefile.wii
 
 Copy `build/wii/parallax.dol` to `apps/parallax/boot.dol` on the SD card and start it from the Homebrew Channel.
@@ -95,5 +98,7 @@ Settings are kept in `sd:/parallax/settings.txt`.
 |---|---|
 | [mbedTLS](https://github.com/Mbed-TLS/mbedtls) (Wii build; the desktop build uses the system library) | Apache-2.0 or GPL-2.0-or-later |
 | [miniav](https://github.com/athenedevelop/miniav) (MP4, H.264, AAC) | CC0 |
+| [libwiiinput](https://github.com/quatric/libwiiinput), [libwiiupdate](https://github.com/quatric/libwiiupdate) (Wii build, submodules) | AGPL-3.0 |
+| [libwiiosk](https://github.com/quatric/libwiiosk) (Wii build, submodule) | see its `LICENSE` |
 | [PDMP3](https://github.com/technosaurus/PDMP3) (MP3) | Public domain |
 | Glyph outlines derived from the Liberation fonts | [SIL OFL 1.1](docs/licenses/OFL-liberation.txt) |
