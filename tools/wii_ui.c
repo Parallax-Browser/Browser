@@ -36,6 +36,8 @@ struct wui {
     unsigned t_load, t_layout, t_paint; uint64_t load_start, spin, spin_drawn; uint64_t page_drawn;
     uint64_t await_field;
     uint64_t clicked_until; char video[URL_MAX];
+    wui_prompt_fn prompt; void *prompt_ctx;
+    struct { int on, progress; char title[48], text[160], detail[160], hint[64]; } popup;
 };
 
 static const char START[] =
@@ -59,6 +61,7 @@ static void fit_view(wui *u) {
 }
 static void set_address(wui *u, const char *s) { snprintf(u->addr, sizeof u->addr, "%s", strncmp(s, "about:", 6) ? s : ""); }
 static void keyboard(wui *u, int on);
+static void run_prompt(wui *u);
 static const char *shown_url(const wui *u) { return u->failed[0] ? u->failed : page_url(u->p); }
 static void arrived(wui *u, int ok) {
     u->pop.pg = 0; u->hover[0] = 0; u->await_field = 0; if (u->kb && !u->editing) keyboard(u, 0);
@@ -152,6 +155,7 @@ static void keys_build(wui *u) {
 }
 static int key_at(const wui *u, int x, int y) { for (int i = 0; i < u->nkey; i++) { const wkey *k = &u->key[i]; if (x >= k->x && x < k->x + k->w + 4 && y >= k->y && y < k->y + KEY_H + 4) return i; } return -1; }
 static void keyboard(wui *u, int on) {
+    if (on && u->prompt) { run_prompt(u); return; }
     if (u->kb == on) return;
     u->kb = on; u->shift = u->sym = 0; fit_view(u); keys_build(u); u->dirty_all = 1;
     if (!on) { u->editing = 0; set_address(u, shown_url(u)); return; }
@@ -167,6 +171,17 @@ static void type_text(wui *u, const char *s) {
     }
     while (*s) { uint32_t cp = utf8_next(&s); int code = cp < 128 && ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9')) ? (int)(cp >= 'a' && cp <= 'z' ? cp - 32 : cp) : cp == 32 ? 32 : 0; page_key(u->p, code, (int)cp, 0, 1); page_key(u->p, code, (int)cp, 0, 0); }
     u->dirty_page = 1;
+}
+/* The platform's own text entry instead of the soft keyboard: the address bar gets the typed address,
+ * a focused page field gets the text typed into it. */
+static void run_prompt(wui *u) {
+    char t[URL_MAX]; int address = u->editing; t[0] = 0;
+    int ok = u->prompt(u->prompt_ctx, address ? "Address" : "Text", address ? u->addr : "", t, sizeof t);
+    if (address) {
+        u->editing = 0; u->sel_all = 0;
+        if (ok && t[0]) wui_open(u, t); else set_address(u, shown_url(u));
+    } else if (ok && t[0]) type_text(u, t);
+    u->dirty_all = 1;
 }
 static void key_press(wui *u, const wkey *k) {
     switch (k->kind) {
@@ -186,7 +201,7 @@ static void key_press(wui *u, const wkey *k) {
     }
 }
 
-#define MENU_N 6
+#define MENU_N 7
 static void menu_rect(const wui *u, int *x, int *y, int *w, int *h) { *w = u->w - 2 * PAD_X < 440 ? u->w - 2 * PAD_X : 440; *h = 56 + MENU_N * ROW_H; *x = u->w - PAD_X - *w; *y = BAR_H + 6; }
 static int menu_at(const wui *u, int x, int y) { int mx, my, mw, mh; menu_rect(u, &mx, &my, &mw, &mh); if (x < mx || x >= mx + mw || y < my + 48 || y >= my + 48 + MENU_N * ROW_H) return -1; return (y - my - 48) / ROW_H; }
 static void apply(wui *u, int reload_page) { page_opts o; options(u, &o); page_set_options(u->p, &o); if (u->save) u->save(&u->set); if (reload_page) reload(u); u->dirty_all = 1; }
@@ -196,17 +211,18 @@ static void menu_pick(wui *u, int i) {
     case 1: u->set.js = !u->set.js; apply(u, 1); break;
     case 2: u->set.images = !u->set.images; apply(u, 1); break;
     case 3: u->set.stats = !u->set.stats; apply(u, 0); break;
-    case 4: u->menu = 0; start_page(u); break;
-    case 5: u->quit = 1; break;
+    case 4: u->set.updates = !u->set.updates; apply(u, 0); break;
+    case 5: u->menu = 0; start_page(u); break;
+    case 6: u->quit = 1; break;
     }
 }
 static void draw_menu(wui *u) {
     canvas *cv = &u->ui; int x, y, w, h; menu_rect(u, &x, &y, &w, &h);
     for (int j = BAR_H; j < u->h; j++) for (int i = 0; i < u->w; i++) blend(cv, i, j, 0x000000, 70);
     round_box(cv, x, y, w, h, 12, UI_LINE, 0xffffff); text(cv, x + 18, y + 30, "Settings", 0, 19, UI_ACCENT, x, x + w);
-    static const char *const name[MENU_N] = { "User agent", "JavaScript", "Images", "Timings", "Start page", "Quit" };
+    static const char *const name[MENU_N] = { "User agent", "JavaScript", "Images", "Timings", "Update check", "Start page", "Quit" };
     for (int i = 0; i < MENU_N; i++) {
-        int ry = y + 48 + i * ROW_H, on = i == 1 ? u->set.js : i == 2 ? u->set.images : i == 3 ? u->set.stats : -1;
+        int ry = y + 48 + i * ROW_H, on = i == 1 ? u->set.js : i == 2 ? u->set.images : i == 3 ? u->set.stats : i == 4 ? u->set.updates : -1;
         if (i == menu_at(u, u->px, u->py)) fill(cv, x + 2, ry, w - 4, ROW_H, UI_HOVER);
         fill(cv, x + 12, ry, w - 24, 1, UI_LINE);
         text(cv, x + 18, ry + 25, name[i], 0, 16, UI_TEXT, x, x + w);
@@ -231,6 +247,29 @@ static void draw_notice(wui *u) {
     int bx = x + (w - 140) / 2, by = y + h - 58, tw = text(0, 0, 0, "OK", 0, 18, 0, 0, 0);
     round_fill(cv, bx, by, 140, 40, 10, UI_ACCENT); if (notice_ok_at(u, u->px, u->py)) round_box(cv, bx - 3, by - 3, 146, 46, 12, UI_ACCENT, UI_ACCENT);
     text(cv, bx + (140 - tw) / 2, by + 26, "OK", 0, 18, 0xffffff, bx, bx + 140);
+}
+static void draw_popup(wui *u) {
+    canvas *cv = &u->ui; int w = u->w - 2 * PAD_X < 480 ? u->w - 2 * PAD_X : 480, h = 190, x = (u->w - w) / 2, y = (u->h - h) / 2;
+    for (int j = 0; j < u->h; j++) for (int i = 0; i < u->w; i++) blend(cv, i, j, 0x000000, 110);
+    round_box(cv, x, y, w, h, 12, UI_LINE, 0xffffff); text(cv, x + 24, y + 38, u->popup.title, 0, 21, UI_ACCENT, x, x + w);
+    text(cv, x + 24, y + 76, u->popup.text, 0, 16, UI_TEXT, x + 8, x + w - 8);
+    if (u->popup.detail[0]) text(cv, x + 24, y + 102, u->popup.detail, 0, 13, UI_MUTED, x + 8, x + w - 8);
+    if (u->popup.progress >= 0) {
+        int bx = x + 24, bw = w - 48, fw = bw * (u->popup.progress > 100 ? 100 : u->popup.progress) / 100;
+        round_fill(cv, bx, y + 112, bw, 10, 5, UI_OFF); if (fw > 0) round_fill(cv, bx, y + 112, fw < 10 ? 10 : fw, 10, 5, UI_ACCENT);
+    }
+    if (u->popup.hint[0]) { int tw = text(0, 0, 0, u->popup.hint, 0, 16, 0, 0, 0); text(cv, x + (w - tw) / 2, y + h - 24, u->popup.hint, 0, 16, UI_TEXT, x + 8, x + w - 8); }
+}
+void wui_set_prompt(wui *u, wui_prompt_fn fn, void *ctx) { u->prompt = fn; u->prompt_ctx = ctx; }
+void wui_set_popup(wui *u, const wui_popup *p) {
+    if (!p) { if (u->popup.on) { u->popup.on = 0; u->dirty_all = 1; } return; }
+    char title[sizeof u->popup.title], body[sizeof u->popup.text], detail[sizeof u->popup.detail], hint[sizeof u->popup.hint];
+    snprintf(title, sizeof title, "%s", p->title ? p->title : ""); snprintf(body, sizeof body, "%s", p->text ? p->text : "");
+    snprintf(detail, sizeof detail, "%s", p->detail ? p->detail : ""); snprintf(hint, sizeof hint, "%s", p->hint ? p->hint : "");
+    if (u->popup.on && u->popup.progress == p->progress && !strcmp(title, u->popup.title) && !strcmp(body, u->popup.text) && !strcmp(detail, u->popup.detail) && !strcmp(hint, u->popup.hint)) return;
+    u->popup.on = 1; u->popup.progress = p->progress;
+    memcpy(u->popup.title, title, sizeof title); memcpy(u->popup.text, body, sizeof body); memcpy(u->popup.detail, detail, sizeof detail); memcpy(u->popup.hint, hint, sizeof hint);
+    u->dirty_all = 1;
 }
 
 static int pop_rows(const wui *u) { int room = (u->h - BAR_H - 24) / ROW_H; return u->pop.n < room ? u->pop.n : room; }
@@ -298,6 +337,7 @@ static void compose(wui *u) {
     if (u->pop.pg) draw_pop(u);
     draw_toolbar(u);
     if (u->notice) draw_notice(u);
+    if (u->popup.on) draw_popup(u);
 }
 
 static int target(const wui *u, int x, int y) {
@@ -399,7 +439,7 @@ int wui_render(wui *u, double ms, int *y0, int *y1) {
         sx = sy = 0; page_scroll(u->p, &sx, &sy); page_render_view(u->p, &u->view, sx, sy); u->t_paint = (unsigned)(plat_now_ms() - t2);
         u->shown_sx = sx; u->shown_sy = sy;
     }
-    int bar_only = !u->dirty_page && !u->dirty_all && !u->notice;
+    int bar_only = !u->dirty_page && !u->dirty_all && !u->notice && !u->popup.on;
     if (bar_only) draw_toolbar(u); else compose(u);
     *y0 = 0; *y1 = bar_only ? BAR_H : u->h;
     u->dirty_page = u->dirty_bar = u->dirty_all = 0; return 1;

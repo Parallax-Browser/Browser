@@ -3,8 +3,19 @@
 #include "../embed/page.h"
 #include "../paint/render.h"
 
-typedef struct { int opera_ua, js, images, stats, welcomed; } wui_settings;
+#include <stddef.h>
+
+typedef struct { int opera_ua, js, images, stats, welcomed, updates; } wui_settings;
 typedef struct wui wui;
+
+/* Optional text entry by the platform (the Wii build uses libwiiosk). Edits `initial` (UTF-8) and
+ * returns nonzero with the result in out (cap bytes), 0 if cancelled. Without it the UI draws its own keyboard. */
+typedef int (*wui_prompt_fn)(void *ctx, const char *title, const char *initial, char *out, size_t cap);
+void  wui_set_prompt(wui *u, wui_prompt_fn fn, void *ctx);
+
+/* A modal box on top of the page (the update popup). progress is 0-100, or -1 for no bar. NULL closes it. */
+typedef struct { const char *title, *text, *detail, *hint; int progress; } wui_popup;
+void  wui_set_popup(wui *u, const wui_popup *p);
 enum { WUI_CLICK = 1, WUI_BACK, WUI_PAGE_UP, WUI_PAGE_DOWN, WUI_MENU, WUI_ADDRESS, WUI_KEYBOARD, WUI_STATS };
 
 #define WUI_UA_OPERA    "Opera/9.30 (Nintendo Wii; U; ; 3642; en)"

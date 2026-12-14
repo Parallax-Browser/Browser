@@ -59,6 +59,12 @@ Copy `build/wii/parallax.dol` to `apps/parallax/boot.dol` on the SD card and sta
 
 Settings are kept in `sd:/parallax/settings.txt`.
 
+Typing in the address bar or a page field opens the Wii system-style keyboard from libwiiosk. It takes over the screen until OK or Cancel; OK puts the text into the address bar or the focused field and does not press Enter.
+
+At start the browser checks the GitHub releases of `Parallax-Browser/Browser` (libwiiupdate) and offers to install a newer version: A installs, B closes the popup. It compares against `VERSION` in `Makefile.wii`, so set that when tagging a release. Turn the check off under Settings > Update check, or with `updates=0` in `settings.txt`.
+
+libwiiupdate and libwiiosk are written for libogc2; `Makefile.wii` builds them against the libogc the browser already uses (see `platform/wii/libogc_compat.h`).
+
 ## Testing
 
     make test       # build and unit tests
@@ -99,6 +105,6 @@ Settings are kept in `sd:/parallax/settings.txt`.
 | [mbedTLS](https://github.com/Mbed-TLS/mbedtls) (Wii build; the desktop build uses the system library) | Apache-2.0 or GPL-2.0-or-later |
 | [miniav](https://github.com/athenedevelop/miniav) (MP4, H.264, AAC) | CC0 |
 | [libwiiinput](https://github.com/quatric/libwiiinput), [libwiiupdate](https://github.com/quatric/libwiiupdate) (Wii build, submodules) | AGPL-3.0 |
-| [libwiiosk](https://github.com/quatric/libwiiosk) (Wii build, submodule) | see its `LICENSE` |
+| [libwiiosk](https://github.com/quatric/libwiiosk) (Wii build, submodule) | zlib |
 | [PDMP3](https://github.com/technosaurus/PDMP3) (MP3) | Public domain |
 | Glyph outlines derived from the Liberation fonts | [SIL OFL 1.1](docs/licenses/OFL-liberation.txt) |
