@@ -49,6 +49,7 @@ static const struct { const char *name, *ua; } UA[] = {
     { "Parallax", "Mozilla/5.0 (X11; Linux x86_64) Parallax/0.1" },
     { "Mobile", "Mozilla/5.0 (Linux; Android 10; Mobile) Parallax/0.1" },
     { "Opera (original Wii)", "Opera/9.30 (Nintendo Wii; U; ; 3642; en)" },
+    { "Nintendo 3DS", "Mozilla/5.0 (New Nintendo 3DS like iPhone) AppleWebKit/536.30 (KHTML, like Gecko) NX/3.0.0.5.22 Mobile NintendoBrowser/1.10.10166.JP" },
 };
 #define UA_N ((int)(sizeof UA / sizeof *UA))
 static void settings_path(char *out, size_t cap, int scripted) {
@@ -177,7 +178,7 @@ static void pop_pick(int i) {
 static void pop_move(int d) { int i = A.pop.hot + d; if (i < 0) i = 0; if (i >= A.pop.n) i = A.pop.n - 1; A.pop.hot = i; pop_show(i); A.dirty_ui = 1; }
 static void compose(void) {
     if (A.dirty_page && !A.in_dialog) fit_hbar();
-    if (A.dirty_page) { int sx, sy; page_scroll(A.p, &sx, &sy); page_render_view(A.p, &A.view, sx, sy); A.shown_sx = sx; A.shown_sy = sy; A.dirty_page = 0; }
+    if (A.dirty_page) { int sx, sy; page_scroll(A.p, &sx, &sy); page_render_view(A.p, &A.view, sx, sy); A.shown_sx = sx; A.shown_sy = sy; A.dirty_page = 0; if (page_oom(A.p)) snprintf(A.status, sizeof A.status, "Out of memory: the page was stopped"); }
     for (int y = 0; y < view_h(); y++) memcpy(&A.ui.px[(y + BAR_H) * A.ui.w], &A.view.px[y * A.view.w], (size_t)view_w() * 4);
     double r[4];
     if (!A.editing && page_focus_rect(A.p, r)) {
@@ -241,7 +242,7 @@ static void script_step(void) {
     if (!fgets(line, sizeof line, A.script)) { A.quit = 1; return; }
     line[strcspn(line, "\n")] = 0; a[0] = 0; if (sscanf(line, "%31s %899[^\n]", cmd, a) < 1 || cmd[0] == '#') return;
     if (!strcmp(cmd, "quit")) A.quit = 1;
-    else if (!strcmp(cmd, "mem")) mem_report_csv(plat_log);
+    else if (!strcmp(cmd, "mem")) { mem_report_csv(plat_log); fprintf(stderr, "js_live_heap,%zu\njs_ast_arena,%zu\n", page_js_heap(A.p), page_js_ast(A.p)); }
     else if (!strcmp(cmd, "idle")) { if (page_loading(A.p) && (!A.wait_until || !SDL_TICKS_PASSED(SDL_GetTicks(), A.wait_until + 30000))) { fseek(A.script, -(long)(strlen(line) + 1), SEEK_CUR); SDL_Delay(20); } }
     else if (!strcmp(cmd, "wait")) A.wait_until = SDL_GetTicks() + (Uint32)atoi(a);
     else if (!strcmp(cmd, "js")) { static char out[4000]; page_eval(A.p, a, out, sizeof out); printf("js: %s\n", out); fflush(stdout); }

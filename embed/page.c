@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#include "../paint/font.h"
 #include "../paint/canvas2d.h"
 #include "../web/storage.h"
 #include "../style/media.h"
@@ -27,6 +28,8 @@
 #include <strings.h>
 #include <ctype.h>
 #include <limits.h>
+#include <setjmp.h>
+#include "../core/oom.h"
 
 int res_to_url(const char *in, char *out, int cap) {
     if (!strncasecmp(in, "http:", 5) || !strncasecmp(in, "https:", 6) || !strncasecmp(in, "file:", 5) || !strncasecmp(in, "data:", 5)) { snprintf(out, (size_t)cap, "%s", in); return 1; }
@@ -102,7 +105,7 @@ static uint8_t *load_http(const char *u, const char *post_type, const char *post
 }
 static uint8_t *load_once(const char *u, const char *post_type, const char *post, uint32_t postlen, uint32_t *len, char *ct, int ctc, char *fin, int finc, const char *ua, int depth, cookie_jar *jar, int want_errors, int *again) {
     if (depth > 8) { snprintf(g_load_error, sizeof g_load_error, "too many redirects"); return 0; }
-    char raw[2048]; const char *w = strstr(u, "web.archive.org/web/"), *js = w ? strstr(w + 20, "js_/") : 0;
+    char raw[4096]; const char *w = strstr(u, "web.archive.org/web/"), *js = w ? strstr(w + 20, "js_/") : 0;
     if (js && js - (w + 20) == 14 && strlen(u) < sizeof raw) { snprintf(raw, sizeof raw, "%s", u); memcpy(raw + (js - u), "id_", 3); u = raw; }
     url pu; url_init(&pu); if (!url_parse(&pu, 0, u)) { url_free(&pu); return 0; }
     int https = !strncasecmp(u, "https:", 6);
@@ -177,13 +180,13 @@ typedef struct { double x, y, w, h; uint8_t set; } nrect;
 typedef struct { uint32_t node; page *pg; char *src; int x, y, w, h; } pframe;
 struct page {
     page_opts o; dom_document d; cs_set s; layout L; int have_dom, have_s, have_L;
-    char url[2048], base[2048]; icache *imgs; int nimg, capimg; svgcache *svgs; int nsvg, capsvg; size_t svg_bytes; char title[256]; int vw, vh;
+    char url[4096], base[4096]; icache *imgs; int nimg, capimg; svgcache *svgs; int nsvg, capsvg; size_t svg_bytes; char title[256]; int vw, vh;
     tcache *texts; int ntext, captext;
     unsigned geo_gen, geo_seen; int geo_sx, geo_sy;
     struct motion *mo; uint32_t nmo, mocap; unsigned mo_gen;
-    jsctx *js; int dirty; nrect *rects; uint32_t nrects; int rects_ok;
+    int oomed; char charset[32]; jsctx *js; uint8_t television, font_wait, resized; int dirty; nrect *rects; uint32_t nrects; int rects_ok;
     struct jarbox *jb; strbuf cookie_text;
-    char nav_url[2048], nav_ctype[96]; strbuf nav_body; int nav_pending, nav_post; char nav_target[64];
+    char nav_url[4096], nav_ctype[96]; strbuf nav_body; int nav_pending, nav_post; char nav_target[64];
     uint32_t hover, active, down_on; double clock_ms; uint32_t img_clock; int repaint, scrolled; const uint32_t *view_px; int view_w, view_h, view_sx, view_sy;
     struct { uint32_t node; int taint; struct c2d *c; } *canvases; int ncanvas, capcanvas;
     struct elscroll { uint32_t node; int x, y; } *scrolls; int nscroll;
@@ -201,7 +204,7 @@ struct page {
     struct flist *pre;
     struct navload *nav; int reflow; double reflow_at; unsigned reflow_cost; struct fetch *img_wait;
     uint32_t rs[32]; int nrs, rs_done;
-    uint64_t sheet_sig; int css_wait; cs_set s2; int have_s2; uint32_t dframes[16][2]; int ndframes;    unsigned js_cost; int in_script; double held_ms; size_t idle_heap;       unsigned style_cost; uint64_t styled_at;
+    uint64_t sheet_sig, env_sig; uint64_t *sig_list; uint32_t sig_n; int css_wait; cs_set s2; int have_s2; uint32_t dframes[16][2]; int ndframes;    unsigned js_cost; int in_script; double held_ms; size_t idle_heap;       unsigned style_cost; uint64_t styled_at;
 };
 typedef struct jarbox { cookie_jar jar; int refs; } jarbox;
 typedef struct fetch {
@@ -214,7 +217,7 @@ typedef struct fetch {
 } fetch;
 #define MAX_PREFETCH 512
 typedef struct flist { int n; fetch *v[MAX_PREFETCH]; } flist;
-typedef struct navload { fetch *doc; flist *pre; char *html; uint32_t hlen; char req[2048], fin[2048]; int phase, traversing, old_hpos; } navload;
+typedef struct navload { fetch *doc; flist *pre; char *html; uint32_t hlen; char req[4096], fin[4096]; int phase, traversing, old_hpos; } navload;
 static void jar_release(jarbox *j) { if (j && __atomic_sub_fetch(&j->refs, 1, __ATOMIC_ACQ_REL) == 0) { cookie_jar_free(&j->jar); free(j); } }
 static void fetch_release(fetch *f) {
     if (!f || __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL)) return;
@@ -262,9 +265,9 @@ static uint8_t *cors_load(const char *url, const char *origin, const char *metho
         if (names.len) { strbuf_append_cstr(&pre, "\r\nAccess-Control-Request-Headers: "); strbuf_append_cstr(&pre, strbuf_cstr(&names)); }
         strbuf_append_cstr(&pre, "\r\n");
         load_meta m = { "OPTIONS", strbuf_cstr(&pre), 0, &rh }; g_meta = &m;
-        char pct[128], pfin[2048]; uint32_t pn = 0; uint8_t *b = load_http(url, 0, 0, 0, &pn, pct, sizeof pct, pfin, sizeof pfin, ua, 0, 0, 0);
+        char pct[128], pfin[4096]; uint32_t pn = 0; uint8_t *b = load_http(url, 0, 0, 0, &pn, pct, sizeof pct, pfin, sizeof pfin, ua, 0, 0, 0);
         g_meta = saved; strbuf_free(&pre);
-        char allow[2048] = ""; int ok = b && m.status >= 200 && m.status < 300 && cors_granted(strbuf_cstr(&rh), origin, cred); free(b);
+        char allow[4096] = ""; int ok = b && m.status >= 200 && m.status < 300 && cors_granted(strbuf_cstr(&rh), origin, cred); free(b);
         if (ok && !simple_method) { head_value(strbuf_cstr(&rh), "access-control-allow-methods", allow, sizeof allow); ok = in_list(allow, method, strlen(method)) || (!cred && !strcmp(allow, "*")); }
         if (ok && names.len) {
             allow[0] = 0; head_value(strbuf_cstr(&rh), "access-control-allow-headers", allow, sizeof allow);
@@ -293,7 +296,7 @@ done:
     g_meta = saved; strbuf_free(&send); strbuf_free(&names); strbuf_free(&rh); return res;
 }
 static void fetch_run(void *ctx) {
-    fetch *f = ctx; char fin[2048]; snprintf(fin, sizeof fin, "%s", f->url);
+    fetch *f = ctx; char fin[4096]; snprintf(fin, sizeof fin, "%s", f->url);
     if (__atomic_load_n(&f->refs, __ATOMIC_ACQUIRE) > 1) {
         g_load_error[0] = 0;
         if (f->origin) {
@@ -342,21 +345,45 @@ static char *abs_url(const page *p, const char *ref) {
     char *r = malloc(strlen(src) + 1); if (r) strcpy(r, src); strbuf_free(&o); return r;
 }
 static page *top_of(page *p) { while (p->parent) p = p->parent; return p; }
+static int page_load_impl(page *p, const char *in);
+static int page_load_poll_impl(page *p);
+static int page_set_html_impl(page *p, const char *url, const char *html, uint32_t len);
+static int page_layout_impl(page *p, int w, int h);
+static int page_render_impl(page *p, canvas *cv, int sx, int sy);
+static int page_render_view_impl(page *p, canvas *cv, int scroll_x, int scroll_y);
+static void page_click_impl(page *p, int x, int y);
+static void page_pointer_impl(page *p, int type, int x, int y);
+static int page_key_impl(page *p, int keycode, int ch, int mods, int down);
+static void page_wheel_impl(page *p, int x, int y, int dx, int dy);
+static int page_tick_impl(page *p, double elapsed_ms);
+static int page_eval_impl(page *p, const char *src, char *out, int cap);
+static int page_follow_impl(page *p);
+static int page_history_impl(page *p, int delta);
+static int page_click_node_impl(page *p, uint32_t node);
+static void page_sync_impl(page *p);
+static void drop_doc(page *p);
+static const char *agent(const page *p) {
+    const char *set = p->o.user_agent;
+    while (p->parent) p = p->parent;
+    if (p->television && !(set && (strstr(set, "TV") || strstr(set, "Web0S") || strstr(set, "Cobalt")))) return "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36";
+    return set;
+}
 static jarbox *jarbox_of(page *p) { page *t = top_of(p); if (!t->jb) { t->jb = calloc(1, sizeof *t->jb); if (!t->jb) return 0; t->jb->refs = 1; cookie_jar_init(&t->jb->jar); strbuf_init(&t->cookie_text, MEM_NET); } return t->jb; }
 static cookie_jar *jar_of(page *p) { jarbox *j = jarbox_of(p); return j ? &j->jar : 0; }
 static const char *origin_url(const page *p) { while (p->parent && (!p->url[0] || !strncasecmp(p->url, "about:", 6))) p = p->parent; return p->url; }
-static int may_load_from(const char *from, const char *abs_, int active) {
+static int url_allowed(const page *p, const char *abs_) { return !p->o.allow_url || !is_net(abs_) || p->o.allow_url(p->o.ui, abs_); }
+static int may_load_from(const page *p, const char *from, const char *abs_, int active) {
     if (is_net(from) && !strncasecmp(abs_, "file:", 5)) return 0;
-    if (active && !strncasecmp(from, "https:", 6) && !strncasecmp(abs_, "http:", 5)) return 0;
-    return 1;
+    if (active && !p->o.allow_mixed && !strncasecmp(from, "https:", 6) && !strncasecmp(abs_, "http:", 5)) return 0;
+    return url_allowed(p, abs_);
 }
-static int may_load(const page *p, const char *abs_, int active) { return may_load_from(origin_url(p), abs_, active); }
+static int may_load(const page *p, const char *abs_, int active) { return may_load_from(p, origin_url(p), abs_, active); }
 static uint8_t *page_res(page *p, const char *abs_, int active, uint32_t *n, char *ct, int ctc, char *fin, int finc) {
     *n = 0; ct[0] = 0; if (!may_load(p, abs_, active)) return 0;
     for (int i = 0; p->pre && i < p->pre->n; i++) { fetch *f = p->pre->v[i]; if (f->used || strcmp(f->url, abs_)) continue;
         plat_flag_wait(&f->done); f->used = 1; uint8_t *d = f->data; f->data = 0; if (!d) return 0; *n = f->len; snprintf(ct, (size_t)ctc, "%s", f->ct); if (fin) snprintf(fin, (size_t)finc, "%s", f->fin ? f->fin : abs_); return d; }
-    if (is_net(abs_)) { if (fin) snprintf(fin, (size_t)finc, "%s", abs_); return load_http(abs_, 0, 0, 0, n, ct, ctc, fin, finc, p->o.user_agent, 0, jar_of(p), 0); }
-    return res_load(abs_, n, ct, ctc, fin, finc, p->o.user_agent);
+    if (is_net(abs_)) { if (fin) snprintf(fin, (size_t)finc, "%s", abs_); return load_http(abs_, 0, 0, 0, n, ct, ctc, fin, finc, agent(p), 0, jar_of(p), 0); }
+    return res_load(abs_, n, ct, ctc, fin, finc, agent(p));
 }
 static int timing(void) { static int on = -1; if (on < 0) on = getenv("PARALLAX_TIMING") != 0; return on; }
 static void timed(const char *what, uint64_t *t) { if (!timing()) return; uint64_t n = plat_now_ms(); fprintf(stderr, "[time] %s %u ms\n", what, (unsigned)(n - *t)); *t = n; }
@@ -386,7 +413,7 @@ static icache *img_get(page *p, const char *ref) {
         fetch *f = 0; for (int i = 0; p->pre && i < p->pre->n && !f; i++) if (!p->pre->v[i]->used && !strcmp(p->pre->v[i]->url, abs_)) f = p->pre->v[i];
         if (!f) {
             if (!p->pre) p->pre = calloc(1, sizeof *p->pre);
-            if (p->pre && p->pre->n < MAX_PREFETCH && (f = fetch_start(abs_, p->o.user_agent, jarbox_of(p), 0, 0, 0, 0))) p->pre->v[p->pre->n++] = f;
+            if (p->pre && p->pre->n < MAX_PREFETCH && (f = fetch_start(abs_, agent(p), jarbox_of(p), 0, 0, 0, 0))) p->pre->v[p->pre->n++] = f;
         }
         if (!f || !plat_flag_get(&f->done)) { p->img_wait = f; free(abs_); return 0; }
     }
@@ -469,7 +496,7 @@ void page_canvas_source(page *p, uint32_t node, image *im, int *taint) {
         *im = ic->im; im->w = ic->pw; im->h = ic->ph;
     } else { if (!img_pixels(p, ic, 1)) return; *im = img_frame(p, ic); }
     im->nframes = 1;
-    char *abs_ = abs_url(p, src); *taint = !abs_ || (strncasecmp(abs_, "data:", 5) && !same_origin(origin_url(p), abs_)); free(abs_);
+    char *abs_ = abs_url(p, src); *taint = !abs_ || (!p->o.no_cors && strncasecmp(abs_, "data:", 5) && !same_origin(origin_url(p), abs_)); free(abs_);
 }
 static int cb_image_size(void *ctx, uint32_t node, const char *url, int *w, int *h) {
     page *p = ctx; if (!p->o.images) return 0;
@@ -567,13 +594,14 @@ static int cb_can_load(void *ctx, const char *url) {
     page *p = ctx; char *a = abs_url(p, url); if (!a) return 0;
     const tcache *t = text_get(p, a); free(a); return t && t->data;
 }
-typedef struct { page *p; int depth; } SCtx;
+typedef struct { page *p; int depth; int seen, skip; } SCtx;
 static uint32_t media_of(const page *p, const char *m) {
-    if (!m || !*m) return MEDIA_ALL; return cs_media_matches(m, p->vw > 0 ? p->vw : 800, p->vh > 0 ? p->vh : 600) ? MEDIA_ALL : MEDIA_PRINT;
+    if (!m || !*m) return MEDIA_ALL; return cs_media_matches(m, p->vw > 0 ? (int)(p->vw / cs_zoom + 0.5f) : 800, p->vh > 0 ? (int)(p->vh / cs_zoom + 0.5f) : 600) ? MEDIA_ALL : MEDIA_PRINT;
 }
 static void css_rebase(const char *css, size_t n, const char *base, strbuf *out) {
     size_t i = 0, copied = 0; int after_import = 0;
     while (i < n) {
+        if (!after_import) { while (i < n && !(css[i] == '/' || css[i] == 'u' || css[i] == 'U' || css[i] == '"' || css[i] == '\'' || css[i] == '@')) i++; if (i >= n) break; }
         char c = css[i];
         if (c == '/' && i + 1 < n && css[i + 1] == '*') { size_t j = i + 2; while (j + 1 < n && !(css[j] == '*' && css[j + 1] == '/')) j++; i = j + 2; continue; }
         size_t s0 = 0, s1 = 0, end = 0;
@@ -611,12 +639,13 @@ static void collect(page *p, uint32_t n, SCtx *sc) {
         if (dom_node_kind(d, k) == DOM_ELEMENT) {
             uint32_t t = dom_node_atom(d, k);
             if (t == T_style) {
-                const char *ty = dom_attr_a(d, k, dom_a_atom[A_type]);
-                if (!ty || !*ty || !strcasecmp(ty, "text/css")) { strbuf css; strbuf_init(&css, MEM_STYLE); for (uint32_t tx = dom_first_child(d, k); tx; tx = dom_next_sibling(d, tx)) if (dom_node_kind(d, tx) == DOM_TEXT) strbuf_append_cstr(&css, dom_node_text(d, tx));
+                const char *ty = dom_attr_a(d, k, dom_a_atom[A_type]); int skipped = sc->depth == 0 && sc->seen++ < sc->skip;
+                if (!skipped && (!ty || !*ty || !strcasecmp(ty, "text/css"))) { strbuf css; strbuf_init(&css, MEM_STYLE); for (uint32_t tx = dom_first_child(d, k); tx; tx = dom_next_sibling(d, tx)) if (dom_node_kind(d, tx) == DOM_TEXT) strbuf_append_cstr(&css, dom_node_text(d, tx));
                     cs_parse(&p->s, strbuf_cstr(&css), css.len, ORIGIN_AUTHOR, media_of(p, dom_attr_a(d, k, dom_a_atom[A_media])), css_import, sc, 0); strbuf_free(&css); }
             } else if (t == T_link) {
                 const char *rel = dom_attr_a(d, k, dom_a_atom[A_rel]), *href = dom_attr_a(d, k, dom_a_atom[A_href]), *ty = dom_attr_a(d, k, dom_a_atom[A_type]);
-                if (rel && href && rel_is_stylesheet(rel) && (!ty || !*ty || !strcasecmp(ty, "text/css"))) { if (!page_res_ready(p, href)) p->css_wait = 1; else css_import(sc, href, media_of(p, dom_attr_a(d, k, dom_a_atom[A_media]))); }
+                int skipped = rel && href && rel_is_stylesheet(rel) && sc->depth == 0 && sc->seen++ < sc->skip;
+                if (!skipped && rel && href && rel_is_stylesheet(rel) && (!ty || !*ty || !strcasecmp(ty, "text/css"))) { if (!page_res_ready(p, href)) p->css_wait = 1; else css_import(sc, href, media_of(p, dom_attr_a(d, k, dom_a_atom[A_media]))); }
             }
         }
         collect(p, k, sc);
@@ -638,7 +667,7 @@ page *page_open(const page_opts *o) {
     page *p = calloc(1, sizeof *p); if (!p) return 0; if (o) p->o = *o; else p->o.images = 1;
     const char *low = getenv("PARALLAX_LOWMEM"); if (low && *low && strcmp(low, "0") && !p->o.img_max_px) { p->o.img_max_px = 640 * 480; p->o.img_budget = 8u << 20; }
     if (!p->o.img_max_px) p->o.img_max_px = 8u << 20; if (!p->o.img_budget) p->o.img_budget = (size_t)256 << 20;
-    p->vw = 800; p->vh = 600; strbuf_init(&p->nav_body, MEM_NET); vec_init(&p->borders, MEM_PAINT); return p;
+    p->vw = 800; p->vh = 600; strcpy(p->charset, "UTF-8"); strbuf_init(&p->nav_body, MEM_NET); vec_init(&p->borders, MEM_PAINT); return p;
 }
 static void drop_frames(page *p) {
     for (int i = 0; i < p->nframes; i++) { page_close(p->frames[i].pg); free(p->frames[i].src); } p->nframes = 0; p->borders.len = 0;
@@ -654,7 +683,7 @@ static void msg_add(page *to, const char *json, const char *origin, uint32_t nod
 void page_post(page *from, int where, uint32_t node, const char *json, const char *target_origin) {
     page *to = 0; if (where == 0) to = from->parent; else if (where == 1) { to = from; while (to->parent) to = to->parent; } else for (int i = 0; i < from->nframes; i++) if (from->frames[i].node == node) to = from->frames[i].pg;
     if (!to || to == from) return;
-    char src[2048], dst[2048], want[2048]; page_origin(from, src, sizeof src); page_origin(to, dst, sizeof dst);
+    char src[4096], dst[4096], want[4096]; page_origin(from, src, sizeof src); page_origin(to, dst, sizeof dst);
     if (strcmp(target_origin, "*")) { if (!strcmp(target_origin, "/")) snprintf(want, sizeof want, "%s", src); else origin_of(target_origin, want, sizeof want); if (strcasecmp(want, dst)) return; }
     uint32_t sender = 0; if (from->parent == to) sender = from->fnode; else if (to->parent != from) { page *c = from; while (c->parent && c->parent != to) c = c->parent; sender = c->fnode; }
     msg_add(to, json, src, sender);
@@ -673,6 +702,7 @@ static void drop_doc(page *p) {
     msgs_drop(p);
     drop_frames(p);
     if (p->js) { jsx_free(p->js); p->js = 0; }
+    if (!p->parent) font_web_reset();
     if (p->have_L) lb_free(&p->L); if (p->have_s) cs_free(&p->s); if (p->have_s2) cs_free(&p->s2); p->have_s2 = 0; p->ndframes = 0; if (p->have_dom) dom_free(&p->d); p->have_L = p->have_s = p->have_dom = 0;
     svg_cache_drop(p); free(p->svgs); p->svgs = 0; p->capsvg = 0;
     for (int i = 0; i < p->ncanvas; i++) c2d_free(p->canvases[i].c); free(p->canvases); p->canvases = 0; p->ncanvas = p->capcanvas = 0;
@@ -696,20 +726,20 @@ static void xhr_text(page *p, const uint8_t *b, uint32_t n, const char *charset,
 }
 int page_xhr(page *p, const char *method, const char *ref, const char *headers, const char *body, uint32_t blen, int cred, int *status, strbuf *resp_headers, strbuf *data) {
     char *a = abs_url(p, ref); if (!a) return 0; int ok = 0; const char *from = origin_url(p);
-    if (is_net(a) && is_net(from) && !same_origin(from, a) && may_load(p, a, 1)) {
-        char o[2048], ct[128], fin[2048]; origin_of(from, o, sizeof o); snprintf(fin, sizeof fin, "%s", a); uint32_t n = 0;
-        uint8_t *b = cors_load(a, o, method, headers, body, blen, cred, jar_of(p), p->o.user_agent, &n, ct, sizeof ct, fin, sizeof fin, status, resp_headers);
+    if (is_net(a) && is_net(from) && !p->o.no_cors && !same_origin(from, a) && may_load(p, a, 1)) {
+        char o[4096], ct[128], fin[4096]; origin_of(from, o, sizeof o); snprintf(fin, sizeof fin, "%s", a); uint32_t n = 0;
+        uint8_t *b = cors_load(a, o, method, headers, body, blen, cred, jar_of(p), agent(p), &n, ct, sizeof ct, fin, sizeof fin, status, resp_headers);
         if (b) { if (p->xhr_raw) xhr_text(p, b, n, "", data); else decode_text(ct, b, n, data); ok = 1; }
         free(b); free(a); return ok;
     }
-    if (is_net(a) && is_net(from) && same_origin(from, a) && may_load(p, a, 1)) {
-        load_meta m = { method, headers, 0, resp_headers }; char ct[128], fin[2048]; snprintf(fin, sizeof fin, "%s", a); uint32_t n = 0;
+    if (is_net(a) && (p->o.no_cors || (is_net(from) && same_origin(from, a))) && may_load(p, a, 1)) {
+        load_meta m = { method, headers, 0, resp_headers }; char ct[128], fin[4096]; snprintf(fin, sizeof fin, "%s", a); uint32_t n = 0;
         const char *type = 0; char tb[256]; for (const char *h = headers; h && *h; h = strstr(h, "\r\n"), h = h ? h + 2 : 0) if (!strncasecmp(h, "content-type:", 13)) { const char *v = h + 13; while (*v == ' ') v++; snprintf(tb, sizeof tb, "%.*s", (int)strcspn(v, "\r"), v); type = tb; }
         strbuf rest; strbuf_init(&rest, MEM_NET); for (const char *h = headers; h && *h;) { const char *e = strstr(h, "\r\n"); if (!e) break; if (strncasecmp(h, "content-type:", 13)) strbuf_append(&rest, h, (uint32_t)(e + 2 - h)); h = e + 2; } m.headers = strbuf_cstr(&rest);
         int has_body = !strcmp(method, "POST") || !strcmp(method, "PUT"); load_meta *saved = g_meta; g_meta = &m;
-        uint8_t *b = load_http(a, has_body ? (type ? type : "text/plain;charset=UTF-8") : 0, has_body ? body : 0, has_body ? blen : 0, &n, ct, sizeof ct, fin, sizeof fin, p->o.user_agent, 0, jar_of(p), 0);
+        uint8_t *b = load_http(a, has_body ? (type ? type : "text/plain;charset=UTF-8") : 0, has_body ? body : 0, has_body ? blen : 0, &n, ct, sizeof ct, fin, sizeof fin, agent(p), 0, cred || same_origin(from, a) ? jar_of(p) : 0, 0);
         g_meta = saved;
-        if (b && same_origin(from, fin)) { const char *cs = strstr(ct, "charset="); char hc[64] = "utf-8"; if (cs) snprintf(hc, sizeof hc, "%.*s", (int)strcspn(cs + 8, "; "), cs + 8); xhr_text(p, b, n, hc, data); *status = m.status; ok = 1; }
+        if (b && (p->o.no_cors || same_origin(from, fin))) { const char *cs = strstr(ct, "charset="); char hc[64] = "utf-8"; if (cs) snprintf(hc, sizeof hc, "%.*s", (int)strcspn(cs + 8, "; "), cs + 8); xhr_text(p, b, n, hc, data); *status = m.status; ok = 1; }
         free(b); strbuf_free(&rest);
     }
     free(a); return ok;
@@ -721,29 +751,29 @@ int page_res_ready(page *p, const char *ref) {
     for (int i = 0; !found && p->pre && i < p->pre->n; i++) { fetch *f = p->pre->v[i]; if (!f->used && !strcmp(f->url, a)) { found = 1; r = plat_flag_get(&f->done); } }
     if (!found && is_net(a) && may_load(p, a, 1)) {
         if (!p->pre) p->pre = calloc(1, sizeof *p->pre);
-        if (p->pre && p->pre->n < MAX_PREFETCH) { fetch *f = fetch_start(a, p->o.user_agent, jarbox_of(p), 0, 0, 0, 0); if (f) { f->blocking = 1; p->pre->v[p->pre->n++] = f; r = 0; } }
+        if (p->pre && p->pre->n < MAX_PREFETCH) { fetch *f = fetch_start(a, agent(p), jarbox_of(p), 0, 0, 0, 0); if (f) { f->blocking = 1; p->pre->v[p->pre->n++] = f; r = 0; } }
     }
     free(a); return r;
 }
 void *page_xhr_begin(page *p, const char *method, const char *ref, const char *headers, const char *body, uint32_t blen, int cred) {
     if (!p->o.async) return 0;
     char *a = abs_url(p, ref); if (!a) return 0; fetch *f = 0; const char *from = origin_url(p);
-    if (is_net(a) && is_net(from) && !same_origin(from, a) && may_load(p, a, 1) && (f = calloc(1, sizeof *f))) {
-        char o[2048]; origin_of(from, o, sizeof o);
-        f->url = strdup(a); f->origin = strdup(o); f->cred = cred != 0; f->method = strdup(method); f->headers = strdup(headers); f->ua = p->o.user_agent ? strdup(p->o.user_agent) : 0;
+    if (is_net(a) && is_net(from) && !p->o.no_cors && !same_origin(from, a) && may_load(p, a, 1) && (f = calloc(1, sizeof *f))) {
+        char o[4096]; origin_of(from, o, sizeof o);
+        f->url = strdup(a); f->origin = strdup(o); f->cred = cred != 0; f->method = strdup(method); f->headers = strdup(headers); f->ua = agent(p) ? strdup(agent(p)) : 0;
         f->post = malloc((size_t)blen + 1); if (f->post) { memcpy(f->post, body, blen); f->post[blen] = 0; f->postlen = blen; }
         jarbox *jb = jarbox_of(p); if (jb) { __atomic_add_fetch(&jb->refs, 1, __ATOMIC_ACQ_REL); f->jb = jb; }
         f->refs = 2; if (!f->url || !f->origin || !f->method || !f->headers || !f->post) { f->refs = 1; fetch_release(f); f = 0; } else plat_async(fetch_run, f);
         free(a); return f;
     }
-    if (is_net(a) && is_net(from) && same_origin(from, a) && may_load(p, a, 1)) {
+    if (is_net(a) && (p->o.no_cors || (is_net(from) && same_origin(from, a))) && may_load(p, a, 1)) {
         const char *type = 0; char tb[256]; for (const char *h = headers; h && *h; h = strstr(h, "\r\n"), h = h ? h + 2 : 0) if (!strncasecmp(h, "content-type:", 13)) { const char *v = h + 13; while (*v == ' ') v++; snprintf(tb, sizeof tb, "%.*s", (int)strcspn(v, "\r"), v); type = tb; }
         strbuf rest; strbuf_init(&rest, MEM_NET); for (const char *h = headers; h && *h;) { const char *e = strstr(h, "\r\n"); if (!e) break; if (strncasecmp(h, "content-type:", 13)) strbuf_append(&rest, h, (uint32_t)(e + 2 - h)); h = e + 2; }
         int has_body = !strcmp(method, "POST") || !strcmp(method, "PUT");
         f = calloc(1, sizeof *f);
-        if (f) { f->url = strdup(a); f->ua = p->o.user_agent ? strdup(p->o.user_agent) : 0; f->method = strdup(method); f->headers = strdup(rest.len ? strbuf_cstr(&rest) : "");
+        if (f) { f->url = strdup(a); f->ua = agent(p) ? strdup(agent(p)) : 0; f->method = strdup(method); f->headers = strdup(rest.len ? strbuf_cstr(&rest) : "");
             if (has_body) { f->post_type = strdup(type ? type : "text/plain;charset=UTF-8"); f->post = malloc((size_t)blen + 1); if (f->post) { memcpy(f->post, body, blen); f->post[blen] = 0; f->postlen = blen; } }
-            jarbox *jb = jarbox_of(p); if (jb) { __atomic_add_fetch(&jb->refs, 1, __ATOMIC_ACQ_REL); f->jb = jb; }
+            jarbox *jb = cred || same_origin(from, a) ? jarbox_of(p) : 0; if (jb) { __atomic_add_fetch(&jb->refs, 1, __ATOMIC_ACQ_REL); f->jb = jb; }
             f->refs = 2; if (!f->url || !f->method || !f->headers) { f->refs = 1; fetch_release(f); f = 0; } else plat_async(fetch_run, f); }
         strbuf_free(&rest);
     }
@@ -753,18 +783,18 @@ int page_xhr_ready(const void *job) { return plat_flag_get(&((const fetch *)job)
 void page_xhr_drop(void *job) { fetch_release(job); }
 int page_xhr_take(page *p, void *job, int *status, strbuf *resp_headers, strbuf *data) {
     fetch *f = job; int ok = 0;
-    if (f->data && (f->origin || same_origin(origin_url(p), f->fin ? f->fin : f->url))) { const char *cs = strstr(f->ct, "charset="); char hc[64] = "utf-8"; if (cs) snprintf(hc, sizeof hc, "%.*s", (int)strcspn(cs + 8, "; "), cs + 8);
+    if (f->data && (f->origin || p->o.no_cors || same_origin(origin_url(p), f->fin ? f->fin : f->url))) { const char *cs = strstr(f->ct, "charset="); char hc[64] = "utf-8"; if (cs) snprintf(hc, sizeof hc, "%.*s", (int)strcspn(cs + 8, "; "), cs + 8);
         xhr_text(p, f->data, f->len, hc, data); if (f->rhdr) strbuf_append_cstr(resp_headers, f->rhdr); *status = f->status; ok = 1; }
     fetch_release(f); return ok;
 }
 static void parser_script(void *ctx, uint32_t script, strbuf *written);
-typedef struct { page *p; flist *l; const char *from; char base[2048]; } pscan;
+typedef struct { page *p; flist *l; const char *from; char base[4096]; } pscan;
 static void prefetch_add(pscan *sc, const char *ref, int active, int blocking) {
     flist *l = sc->l; if (l->n >= MAX_PREFETCH || !*ref) return;
     while (isspace((unsigned char)*ref)) ref++;
     strbuf o; strbuf_init(&o, MEM_NET); if (!url_resolve(sc->base, ref, &o)) { strbuf_free(&o); return; }
-    const char *a = strbuf_cstr(&o); int ok = is_net(a) && may_load_from(sc->from, a, active); for (int i = 0; ok && i < l->n; i++) if (!strcmp(l->v[i]->url, a)) ok = 0;
-    if (ok) { fetch *f = fetch_start(a, sc->p->o.user_agent, jarbox_of(sc->p), 0, 0, 0, 0); if (f) { f->blocking = (uint8_t)blocking; l->v[l->n++] = f; } }
+    const char *a = strbuf_cstr(&o); int ok = is_net(a) && may_load_from(sc->p, sc->from, a, active); for (int i = 0; ok && i < l->n; i++) if (!strcmp(l->v[i]->url, a)) ok = 0;
+    if (ok) { fetch *f = fetch_start(a, agent(sc->p), jarbox_of(sc->p), 0, 0, 0, 0); if (f) { f->blocking = (uint8_t)blocking; l->v[l->n++] = f; } }
     strbuf_free(&o);
 }
 static const char *scan_attr(const char *s, const char *end, char *name, size_t nc, char *val, size_t vc) {
@@ -782,8 +812,8 @@ static flist *prefetch_scan(page *p, const char *url, const char *html, uint32_t
     while (s < end && (s = memchr(s, '<', (size_t)(end - s)))) {
         s++; if (end - s >= 3 && !strncmp(s, "!--", 3)) { const char *c = s + 3; while (c + 2 < end && strncmp(c, "-->", 3)) c++; s = c; continue; }
         char tag[16]; size_t t = 0; while (s < end && isalnum((unsigned char)*s)) { if (t + 1 < sizeof tag) tag[t++] = (char)tolower((unsigned char)*s); s++; } tag[t] = 0; if (!t) continue;
-        char src[2048] = "", href[2048] = "", rel[64] = "", bg[2048] = "", type[32] = "";
-        while (s < end && *s != '>') { char an[24], av[2048]; const char *b = s; s = scan_attr(s, end, an, sizeof an, av, sizeof av); if (s == b) { s++; continue; }
+        char src[4096] = "", href[4096] = "", rel[64] = "", bg[4096] = "", type[32] = "";
+        while (s < end && *s != '>') { char an[24], av[4096]; const char *b = s; s = scan_attr(s, end, an, sizeof an, av, sizeof av); if (s == b) { s++; continue; }
             if (!strcmp(an, "src")) strcpy(src, av); else if (!strcmp(an, "href")) strcpy(href, av); else if (!strcmp(an, "rel")) snprintf(rel, sizeof rel, "%.63s", av);
             else if (!strcmp(an, "background")) strcpy(bg, av); else if (!strcmp(an, "type")) snprintf(type, sizeof type, "%.31s", av); }
         if (!strcmp(tag, "base") && *href) { strbuf o; strbuf_init(&o, MEM_NET); if (url_resolve(url, href, &o)) snprintf(sc.base, sizeof sc.base, "%s", strbuf_cstr(&o)); strbuf_free(&o); }
@@ -795,13 +825,14 @@ static flist *prefetch_scan(page *p, const char *url, const char *html, uint32_t
     return sc.l;
 }
 static int set_html(page *p, const char *url, const char *html, uint32_t len, flist *pre) {
-    char u[2048]; snprintf(u, sizeof u, "%s", url);
+    char u[4096]; snprintf(u, sizeof u, "%s", url);
     drop_doc(p); p->doc_serial++; strcpy(p->url, u); strcpy(p->base, u);
     if (!p->depth) { input_seen(); g_hold_until = 0; } p->held_ms = 0; p->idle_heap = 0;
     if (!dom_init(&p->d)) { flist_free(pre); return 0; } p->have_dom = 1;
     p->pre = pre ? pre : prefetch_scan(p, u, html, len);
     if (p->o.js) {
         p->js = jsx_new(p); if (!p->js) return 0;
+        if (!p->depth && p->o.on_context) p->o.on_context(p->o.ui, p, p->js->J);
         if (!html_parse_scripted(&p->d, html, len, parser_script, p)) return 0;
     } else if (!html_parse_utf8(&p->d, html, len)) return 0;
     find_base_title(p, dom_document_node(&p->d)); page_mark_dirty(p); return 1;
@@ -815,22 +846,23 @@ static int set_html_pre(page *p, const char *url, const char *html, uint32_t len
     frames_update(p);
     return 1;
 }
-int page_set_html(page *p, const char *url, const char *html, uint32_t len) { page_load_cancel(p); return set_html_pre(p, url, html, len, 0); }
-static int decode_page(uint8_t *b, uint32_t n, const char *ct, strbuf *u) {
+static int page_set_html_impl(page *p, const char *url, const char *html, uint32_t len) { page_load_cancel(p); strcpy(p->charset, "UTF-8"); return set_html_pre(p, url, html, len, 0); }
+static int decode_page(page *p, uint8_t *b, uint32_t n, const char *ct, strbuf *u) {
     const char *cs = strstr(ct, "charset="); char hc[64] = ""; if (cs) { cs += 8; snprintf(hc, sizeof hc, "%.63s", cs); }
-    int ok = charset_decode_page(b, n, hc[0] ? hc : 0, u, 0); free(b); return ok;
+    char used[32] = ""; int ok = charset_decode_page(b, n, hc[0] ? hc : 0, u, used); free(b);
+    if (used[0]) snprintf(p->charset, sizeof p->charset, "%s", used); return ok;
 }
 static int load_bytes(page *p, uint8_t *b, uint32_t n, const char *ct, const char *fin) {
-    strbuf u; strbuf_init(&u, MEM_PARSE); int ok = decode_page(b, n, ct, &u);
+    strbuf u; strbuf_init(&u, MEM_PARSE); int ok = decode_page(p, b, n, ct, &u);
     if (ok) ok = set_html_pre(p, fin, strbuf_cstr(&u), u.len, 0); strbuf_free(&u); return ok;
 }
 static void scroll_fragment(page *p);
 static const char *frag_of(const char *u) { const char *h = strchr(u, '#'); return h ? h : ""; }
 int page_push_state(page *p, const char *url, const char *state, int replace) {
-    char u[2048]; snprintf(u, sizeof u, "%s", p->url);
+    char u[4096]; snprintf(u, sizeof u, "%s", p->url);
     if (url) {
         strbuf o; strbuf_init(&o, MEM_NET); int ok = url_resolve(p->base, url, &o); if (ok) snprintf(u, sizeof u, "%s", strbuf_cstr(&o)); strbuf_free(&o); if (!ok) return 0;
-        char a[2048], b[2048]; origin_of(p->url, a, sizeof a); origin_of(u, b, sizeof b); if (strcasecmp(a, b)) return 0;
+        char a[4096], b[4096]; origin_of(p->url, a, sizeof a); origin_of(u, b, sizeof b); if (strcasecmp(a, b)) return 0;
         if (!strcmp(a, "file:") && strcspn(u, "#?") != strcspn(p->url, "#?")) return 0;
     }
     if (!p->parent && !p->nhist) hist_add(p, p->url, 0);
@@ -843,7 +875,7 @@ int page_push_state(page *p, const char *url, const char *state, int replace) {
 }
 const char *page_history_state(page *p) { return !p->parent && p->nhist && p->hdoc[p->hpos] == p->doc_serial ? p->hstate[p->hpos] : 0; }
 web_storage *page_storage(page *p, int session) {
-    char o[2048]; origin_of(origin_url(p), o, sizeof o); while (p->parent) p = p->parent;
+    char o[4096]; origin_of(origin_url(p), o, sizeof o); while (p->parent) p = p->parent;
     for (int i = 0; i < p->nstores; i++) if (!strcmp(p->stores[i].origin, o)) return &p->stores[i].area[session != 0];
     if (p->nstores >= 32) return 0;
     struct origin_store *s = realloc(p->stores, sizeof *s * (size_t)(p->nstores + 1)); if (!s) return 0; p->stores = s; s += p->nstores;
@@ -862,11 +894,11 @@ static void hist_push(page *p, const char *u) {
 }
 int page_history_length(const page *p) { while (p->parent) p = p->parent; return p->nhist > 0 ? p->nhist : 1; }
 int page_can_history(const page *p, int delta) { while (p->parent) p = p->parent; int t = p->hpos + delta; return delta && p->nhist && t >= 0 && t < p->nhist; }
-int page_history(page *p, int delta) {
+static int page_history_impl(page *p, int delta) {
     while (p->parent) p = p->parent; int t = p->hpos + delta; if (!delta || !p->nhist || t < 0 || t >= p->nhist) return 0;
-    char u[2048]; snprintf(u, sizeof u, "%s", p->hist[t]);
+    char u[4096]; snprintf(u, sizeof u, "%s", p->hist[t]);
     if (p->hdoc[t] == p->doc_serial && p->have_dom) {
-        char old[2048]; snprintf(old, sizeof old, "%s", p->url); snprintf(p->url, sizeof p->url, "%s", u); p->hpos = t; scroll_fragment(p);
+        char old[4096]; snprintf(old, sizeof old, "%s", p->url); snprintf(p->url, sizeof p->url, "%s", u); p->hpos = t; scroll_fragment(p);
         if (p->js) { jsx_fire_popstate(p->js, p->hstate[t]); if (strcmp(frag_of(old), frag_of(u))) jsx_fire_hashchange(p->js, old, u); }
         page_mark_dirty(p); return 1;
     }
@@ -887,7 +919,7 @@ static int nav_step(page *p, int block) {
         if (!f->data) { snprintf(g_load_error, sizeof g_load_error, "%s", f->err); goto fail; }
         snprintf(v->fin, sizeof v->fin, "%s", f->fin ? f->fin : f->url);
         strbuf u; strbuf_init(&u, MEM_PARSE); uint8_t *b = f->data; f->data = 0;
-        if (!decode_page(b, f->len, f->ct, &u)) { strbuf_free(&u); goto fail; }
+        if (!decode_page(p, b, f->len, f->ct, &u)) { strbuf_free(&u); goto fail; }
         v->html = malloc(u.len + 1); if (!v->html) { strbuf_free(&u); goto fail; } memcpy(v->html, strbuf_cstr(&u), u.len); v->html[u.len] = 0; v->hlen = u.len; strbuf_free(&u);
         v->pre = prefetch_scan(p, v->fin, v->html, v->hlen); v->phase = 1;
     }
@@ -904,16 +936,21 @@ static int nav_step(page *p, int block) {
 fail:
     page_load_cancel(p); return -1;
 }
+static int is_television(const char *url) {
+    static const char at[] = "https://www.youtube.com/tv";
+    return !strncasecmp(url, at, sizeof at - 1) && (!url[sizeof at - 1] || strchr("/?#", url[sizeof at - 1]));
+}
 static int nav_begin(page *p, const char *req, const char *post_type, const char *post, uint32_t postlen) {
     page_load_cancel(p); g_load_error[0] = 0;
+    if (!p->parent) p->television = (uint8_t)is_television(req);
     navload *v = calloc(1, sizeof *v); if (!v) return 0; snprintf(v->req, sizeof v->req, "%s", req);
-    char target[2048]; snprintf(target, sizeof target, "%s", req); if (!post) target[strcspn(target, "#")] = 0;
-    v->doc = fetch_start(target, p->o.user_agent, jarbox_of(p), post_type, post, postlen, 1); if (!v->doc) { free(v); return 0; }
+    char target[4096]; snprintf(target, sizeof target, "%s", req); if (!post) target[strcspn(target, "#")] = 0;
+    v->doc = fetch_start(target, agent(p), jarbox_of(p), post_type, post, postlen, 1); if (!v->doc) { free(v); return 0; }
     v->traversing = p->traversing; v->old_hpos = p->hpos; p->nav = v;
     if (p->o.async) return 1;
     return nav_step(p, 1) > 0;
 }
-int page_load_poll(page *p) {
+static int page_load_poll_impl(page *p) {
     int r = nav_step(p, 0);
     for (int i = 0; i < p->nframes && !r; i++) { page *c = p->frames[i].pg; int k = page_load_poll(c); if (k < 0) page_set_html(c, "about:blank", "", 0); else if (k > 0) msg_add(p, 0, "", p->frames[i].node); }
     return r;
@@ -924,12 +961,13 @@ int page_loading(const page *p) {
     for (int i = 0; i < p->nframes; i++) if (page_loading(p->frames[i].pg)) r = 1;
     return r;
 }
-int page_load(page *p, const char *in) {
+static int page_load_impl(page *p, const char *in) {
     p->js_stop = 0;
-    char url_[2048]; res_to_url(in, url_, sizeof url_); uint32_t n; char ct[128], fin[2048]; const char *full = strncasecmp(in, "data:", 5) ? url_ : in;
+    char url_[4096]; res_to_url(in, url_, sizeof url_); uint32_t n; char ct[128], fin[4096]; const char *full = strncasecmp(in, "data:", 5) ? url_ : in;
+    if (p->depth && !url_allowed(p, full)) return 0;
     if (is_net(full)) return nav_begin(p, full, 0, 0, 0);
     page_load_cancel(p); g_load_error[0] = 0;
-    uint8_t *b = res_load(full, &n, ct, sizeof ct, fin, sizeof fin, p->o.user_agent); if (!b) return 0;
+    uint8_t *b = res_load(full, &n, ct, sizeof ct, fin, sizeof fin, agent(p)); if (!b) return 0;
     hist_push(p, strchr(url_, '#') ? url_ : fin);
     int ok = load_bytes(p, b, n, ct, fin); if (ok && strchr(url_, '#')) { snprintf(p->url, sizeof p->url, "%s", url_); scroll_fragment(p); } return ok;
 }
@@ -939,40 +977,85 @@ static int cb_media_size(void *ctx, uint32_t node, int *w, int *h);
 static int is_media_el(page *p, uint32_t n);
 static int media_tick(page *p, double ms);
 static uint64_t fnv(uint64_t h, const char *s) { for (; s && *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull; return (h ^ 0xff) * 1099511628211ull; }
-static uint64_t sheet_sig(page *p, uint32_t n, uint64_t h) {
+static uint64_t root_css_hash(page *p, uint32_t n, uint64_t h) {
     dom_document *d = &p->d;
     for (uint32_t k = dom_first_child(d, n); k; k = dom_next_sibling(d, k)) {
         if (dom_node_kind(d, k) == DOM_ELEMENT) {
             uint32_t t = dom_node_atom(d, k);
-            if (t == T_style) { h = fnv(fnv(h, "s"), dom_attr_a(d, k, dom_a_atom[A_media])); h = fnv(h, dom_attr_a(d, k, dom_a_atom[A_type])); for (uint32_t tx = dom_first_child(d, k); tx; tx = dom_next_sibling(d, tx)) if (dom_node_kind(d, tx) == DOM_TEXT) h = (h ^ (uintptr_t)dom_node_text(d, tx)) * 1099511628211ull; }
+            if (t == T_style) { h = fnv(fnv(h, "s"), dom_attr_a(d, k, dom_a_atom[A_media])); h = fnv(h, dom_attr_a(d, k, dom_a_atom[A_type])); for (uint32_t tx = dom_first_child(d, k); tx; tx = dom_next_sibling(d, tx)) if (dom_node_kind(d, tx) == DOM_TEXT) h = fnv(h, dom_node_text(d, tx)); }
             else if (t == T_link) { const char *rel = dom_attr_a(d, k, dom_a_atom[A_rel]), *href = dom_attr_a(d, k, dom_a_atom[A_href]); if (rel && href && rel_is_stylesheet(rel)) { h = fnv(fnv(h, href), dom_attr_a(d, k, dom_a_atom[A_media])); h = fnv(h, page_res_ready(p, href) ? "1" : "0"); } }
         }
-        h = sheet_sig(p, k, h);
+        h = root_css_hash(p, k, h);
     }
     return h;
 }
-static uint64_t current_sig(page *p) {
-    char env_[64]; snprintf(env_, sizeof env_, "%d,%d,%d,%u", p->vw, p->vh, p->d.quirks, p->doc_serial);
-    uint64_t h = sheet_sig(p, dom_document_node(&p->d), fnv(14695981039346656037ull, env_));
-    for (uint32_t i = 0; i < p->d.shadows.len; i++) { uint32_t f = ((uint32_t *)p->d.shadows.data)[2 * i + 1]; char t[16]; snprintf(t, sizeof t, "s%u", f); h = sheet_sig(p, f, fnv(h, t)); }
+static uint64_t sheet_sig(page *p, uint32_t n, uint64_t h, vec *list) {
+    dom_document *d = &p->d;
+    for (uint32_t k = dom_first_child(d, n); k; k = dom_next_sibling(d, k)) {
+        if (dom_node_kind(d, k) == DOM_ELEMENT) {
+            uint32_t t = dom_node_atom(d, k);
+            if (t == T_style) { h = fnv(fnv(h, "s"), dom_attr_a(d, k, dom_a_atom[A_media])); h = fnv(h, dom_attr_a(d, k, dom_a_atom[A_type])); for (uint32_t tx = dom_first_child(d, k); tx; tx = dom_next_sibling(d, tx)) if (dom_node_kind(d, tx) == DOM_TEXT) h = (h ^ (uintptr_t)dom_node_text(d, tx)) * 1099511628211ull; if (list) { uint64_t *e = vec_push(list, 8); if (e) *e = h; } }
+            else if (t == T_link) { const char *rel = dom_attr_a(d, k, dom_a_atom[A_rel]), *href = dom_attr_a(d, k, dom_a_atom[A_href]); if (rel && href && rel_is_stylesheet(rel)) { h = fnv(fnv(h, href), dom_attr_a(d, k, dom_a_atom[A_media])); h = fnv(h, page_res_ready(p, href) ? "1" : "0"); if (list) { uint64_t *e = vec_push(list, 8); if (e) *e = h; } } }
+        }
+        h = sheet_sig(p, k, h, list);
+    }
     return h;
+}
+static uint64_t current_sig(page *p, vec *list, uint64_t *env) {
+    char env_[64]; snprintf(env_, sizeof env_, "%d,%d,%d,%u", p->vw, p->vh, p->d.quirks, p->doc_serial);
+    uint64_t h = fnv(14695981039346656037ull, env_); *env = h;
+    h = sheet_sig(p, dom_document_node(&p->d), h, list);
+    for (uint32_t i = 0; i < p->d.shadows.len; i++) { uint32_t f = ((uint32_t *)p->d.shadows.data)[2 * i + 1]; char t[16]; snprintf(t, sizeof t, "s%u", f); h = sheet_sig(p, f, fnv(h, t), list); }
+    return h;
+}
+static uint64_t sig_only(page *p) { uint64_t e; return current_sig(p, 0, &e); }
+static void load_faces(page *p) {
+    p->font_wait = 0;
+    for (int i = 0; i < p->s.nfaces; i++) {
+        const cs_face *f = &p->s.faces[i];
+        char *a = abs_url(p, f->url); if (!a) continue;
+        if (!font_web_have(f->family, a)) {
+            if (!page_res_ready(p, a)) p->font_wait = 1;
+            else { uint32_t n; char ct[128]; uint8_t *b = page_res(p, a, 0, &n, ct, sizeof ct, 0, 0); if (b) { font_web_add(f->family, f->weight, a, b, n); free(b); } }
+        }
+        free(a);
+    }
+}
+static int faces_arrived(page *p) {
+    for (int i = 0; p->have_s && i < p->s.nfaces; i++) {
+        char *a = abs_url(p, p->s.faces[i].url); if (!a) continue;
+        int ready = 0;
+        for (int k = 0; p->pre && k < p->pre->n && !ready; k++) { fetch *f = p->pre->v[k]; ready = !f->used && !strcmp(f->url, a) && plat_flag_get(&f->done); }
+        free(a); if (ready) return 1;
+    }
+    return 0;
 }
 static void restyle(page *p) {
     uint64_t t0 = timing() ? plat_now_ms() : 0;
     if (p->have_L) p->repaint = 1;
     if (p->have_L) { lb_free(&p->L); p->have_L = 0; }
-    uint64_t sig = current_sig(p);
+    vec sl; vec_init(&sl, MEM_STYLE); uint64_t env_h = 0, sig = current_sig(p, &sl, &env_h);
     int reuse = p->have_s && sig == p->sheet_sig; p->css_wait = 0;
-    if (p->have_s && !reuse) { cs_free(&p->s); p->have_s = 0; }
+    uint32_t ns = (uint32_t)sl.len; const uint64_t *nl = (const uint64_t *)sl.data;
+    int incr = p->have_s && !reuse && env_h == p->env_sig && p->sig_n && p->sig_n <= ns && !memcmp(p->sig_list, nl, (size_t)p->sig_n * 8);
+    if (timing() && p->have_s && !reuse && !incr) { uint32_t m = 0; while (m < p->sig_n && m < ns && p->sig_list[m] == nl[m]) m++; fprintf(stderr, "[css] reparse reason: env %s, old sheets %u, new sheets %u, first difference at %u\n", env_h == p->env_sig ? "same" : "changed", p->sig_n, ns, m); }
+    if (p->have_s && !reuse && !incr) { cs_free(&p->s); p->have_s = 0; }
     p->rects_ok = 0; p->dirty = 0; p->nrs = p->rs_done = p->reflow = 0;
     p->title[0] = 0; find_base_title(p, dom_document_node(&p->d));
     if (reuse) cs_reset_computed(&p->s);
     else {
-        cs_init(&p->s); p->s.vw = p->vw; p->s.vh = p->vh; cs_ua_sheet(&p->s, p->d.quirks == 2); p->have_s = 1;
-        SCtx sc = { p, 0 }; collect(p, dom_document_node(&p->d), &sc);
-        for (uint32_t i = 0; i < p->d.shadows.len; i++) { uint32_t f = ((uint32_t *)p->d.shadows.data)[2 * i + 1]; p->s.cur_scope = f; collect(p, f, &sc); }
-        p->s.cur_scope = 0; cs_mark_parsed(&p->s); p->sheet_sig = sig;
+        int skip = 0;
+        if (incr) { cs_reset_computed(&p->s); skip = (int)p->sig_n; }
+        else { cs_init(&p->s); p->s.vw = (int)(p->vw / cs_zoom + 0.5f); p->s.vh = (int)(p->vh / cs_zoom + 0.5f); cs_ua_sheet(&p->s, p->d.quirks == 2); p->have_s = 1; }
+        SCtx sc = { p, 0, 0, skip }; collect(p, dom_document_node(&p->d), &sc);
+        for (uint32_t i = 0; i < p->d.shadows.len; i++) { uint32_t f = ((uint32_t *)p->d.shadows.data)[2 * i + 1]; uint32_t hh = root_css_hash(p, f, 14695981039346656037ull); int sk = sc.skip; if (cs_scope_share(&p->s, f, hh)) sc.skip = 0x7fffffff; p->s.cur_scope = f; collect(p, f, &sc); sc.skip = sk; }
+        p->s.cur_scope = 0; cs_mark_parsed(&p->s); p->sheet_sig = sig; p->env_sig = env_h;
+        uint64_t *keep = realloc(p->sig_list, ((size_t)ns + 1) * 8); if (keep) { p->sig_list = keep; memcpy(keep, nl, (size_t)ns * 8); p->sig_n = ns; } else p->sig_n = 0;
     }
+    vec_free(&sl, 8);
+    load_faces(p);
+    if (timing()) fprintf(stderr, "[css] %s after %u ms\n", reuse ? "reused" : incr ? "incremental" : "reparsed", (unsigned)(plat_now_ms() - t0));
+    if (timing()) fprintf(stderr, "[css] rules %u decls %u comps %u extra %u styles %u nodes %u\n", p->s.rules.len, p->s.decls.len, p->s.comps.len, (unsigned)p->s.extra.len, p->s.nstyles, p->s.node_style.len);
     timed("Stylesheets", &t0); if (!cs_style_document(&p->s, &p->d, p->o.js)) return; timed("cascade", &t0);
     lenv env; memset(&env, 0, sizeof env); env.ctx = p; env.image_size = cb_image_size; env.can_load = cb_can_load; env.media_size = cb_media_size; env.canvas = p->o.js;
     if (!lb_init(&p->L, &p->d, &p->s, &env)) return; p->have_L = 1;
@@ -987,10 +1070,17 @@ static void relayout(page *p) {
     if (!lb_build(&p->L) || !lb_layout(&p->L, p->vw * 64, p->vh * 64)) { lb_free(&p->L); p->have_L = 0; }
     scrolls_after_layout(p);
 }
-int page_layout(page *p, int w, int h) { if (!p->have_dom) return 0; p->vw = w; p->vh = h; restyle(p); frames_update(p); return p->have_L; }
-void page_set_viewport(page *p, int w, int h) { if (w != p->vw || h != p->vh) { p->vw = w; p->vh = h; p->dirty = 1; } }
-void page_viewport(page *p, int *w, int *h) { *w = p->vw; *h = p->vh; }
-void page_mark_dirty(page *p) { p->dirty = 1; p->rects_ok = 0; }
+static int page_layout_impl(page *p, int w, int h) { if (!p->have_dom) return 0; p->vw = w; p->vh = h; restyle(p); frames_update(p); return p->have_L; }
+void page_set_viewport(page *p, int w, int h) { if (w != p->vw || h != p->vh) { if (p->vw > 0 && p->vh > 0) p->resized = 1; p->vw = w; p->vh = h; p->dirty = 1; } }
+void page_viewport(page *p, int *w, int *h) { *w = (int)(p->vw / cs_zoom + 0.5f); *h = (int)(p->vh / cs_zoom + 0.5f); }
+void page_set_zoom(float z) { cs_zoom = z >= 0.25f && z <= 8.0f ? z : 1.0f; }
+float page_zoom(void) { return cs_zoom; }
+int page_node_rect_css(page *p, uint32_t node, double r[4]) { if (!page_node_rect(p, node, r)) return 0; for (int i = 0; i < 4; i++) r[i] /= cs_zoom; return 1; }
+int page_doc_width_css(const page *p) { return (int)(page_doc_width(p) / cs_zoom + 0.5f); }
+int page_doc_height_css(const page *p) { return (int)(page_doc_height(p) / cs_zoom + 0.5f); }
+void page_mark_dirty(page *p) {
+    p->dirty = 1; p->rects_ok = 0;
+}
 void page_mark_text(page *p, uint32_t node) {
     uint32_t el = dom_parent(&p->d, node); const char *nm = el ? dom_node_name(&p->d, el) : 0;
     uint32_t st = p->have_s && el ? cs_node_style(&p->s, el) : 0;
@@ -1004,10 +1094,37 @@ void page_mark_style(page *p, uint32_t node) {
     if (i == p->nrs) { if (p->nrs == (int)(sizeof p->rs / sizeof *p->rs)) { page_mark_dirty(p); return; } p->rs[p->nrs++] = node; }
     p->rects_ok = 0; p->repaint = 1;
 }
-void page_sync(page *p) {
+int page_tree_plain(page *p, uint32_t root) {
+    static const char *const special[] = { "link", "style", "script", "template", "slot", "base", "meta", "title", "frame", "frameset", "iframe", "object", "embed", "svg", "video", "audio", "canvas", "textarea", "select", "option", "details", "dialog" };
+    dom_document *d = &p->d; uint32_t n = root; int count = 0;
+    for (;;) {
+        if (dom_node_kind(d, n) == DOM_ELEMENT) {
+            const char *nm = dom_node_name(d, n); if (!nm || strchr(nm, '-') || ++count > 400) return 0;
+            for (size_t i = 0; i < sizeof special / sizeof *special; i++) if (!strcasecmp(nm, special[i])) return 0;
+        }
+        uint32_t c = dom_first_child(d, n); if (c) { n = c; continue; }
+        while (n != root && !dom_next_sibling(d, n)) n = dom_parent(d, n);
+        if (n == root) return 1; n = dom_next_sibling(d, n);
+    }
+}
+void page_mark_tree(page *p, uint32_t parent, uint32_t child, uint32_t old_parent) {
+    if (!p->have_s || !parent || (child && !page_tree_plain(p, child))) { page_mark_dirty(p); return; }
+    page_mark_style(p, parent); if (old_parent && old_parent != parent) page_mark_style(p, old_parent);
+}
+void page_mark_attr(page *p, uint32_t node, const char *name) {
+    static const char *const local[] = { "class", "id", "hidden", "disabled", "checked", "selected", "open", "role", "tabindex", "title", "lang", "dir" };
+    int ok = 0; for (size_t i = 0; i < sizeof local / sizeof *local && !ok; i++) ok = !strcasecmp(name, local[i]);
+    if (!ok) ok = !strncasecmp(name, "aria-", 5) || !strncasecmp(name, "data-", 5);
+    const char *nm = dom_node_name(&p->d, node);
+    if (!ok || !p->have_s || !nm || !strcasecmp(nm, "link") || !strcasecmp(nm, "style") || !strcasecmp(nm, "script") || !strcasecmp(nm, "template") || !strcasecmp(nm, "slot") || !strcasecmp(nm, "input") || !strcasecmp(nm, "option")) { page_mark_dirty(p); return; }
+    if (cs_has_sibling_rules(&p->s)) { uint32_t par = dom_parent(&p->d, node); if (!par || dom_node_kind(&p->d, par) != DOM_ELEMENT) { page_mark_dirty(p); return; } node = par; }
+    page_mark_style(p, node);
+}
+static void page_sync_impl(page *p) {
     if (p->have_dom && (p->dirty || !p->have_L)) {
         if (p->o.async && p->in_script && p->have_L && p->style_cost >= 15 && plat_now_ms() - p->styled_at < 3u * p->style_cost) return;
         uint64_t t0 = plat_now_ms(); restyle(p); p->styled_at = plat_now_ms(); p->style_cost = (unsigned)(p->styled_at - t0);
+        if (timing()) { static unsigned full, ms; full++; ms += p->style_cost; if (full % 20 == 0) fprintf(stderr, "[time] full restyles %u, %u ms total\n", full, ms); }
         return;
     }
     if (p->have_dom && p->nrs) {
@@ -1073,7 +1190,7 @@ static void frames_update(page *p) {
     if (!p->d.frameset) { int any = 0; for (uint32_t i = 1; i <= p->d.nodes.high && !any; i++) if (dom_node_kind(&p->d, i) == DOM_ELEMENT && (dom_node_atom(&p->d, i) == T_iframe || dom_node_atom(&p->d, i) == T_object)) any = 1; if (!any && !p->nframes) return; }
     frect fr[MAX_FRAMES]; int n = collect_frame_rects(p, fr); pframe old[MAX_FRAMES]; int nold = p->nframes; memcpy(old, p->frames, sizeof(pframe) * (size_t)nold); p->nframes = 0;
     for (int i = 0; i < n; i++) {
-        const char *src = dom_get_attribute(&p->d, fr[i].node, dom_node_atom(&p->d, fr[i].node) == T_object ? "data" : "src"); if (!src) src = ""; char abs_[2048] = "";
+        const char *src = dom_get_attribute(&p->d, fr[i].node, dom_node_atom(&p->d, fr[i].node) == T_object ? "data" : "src"); if (!src) src = ""; char abs_[4096] = "";
         if (*src) { strbuf o; strbuf_init(&o, MEM_NET); if (url_resolve(p->base, src, &o)) snprintf(abs_, sizeof abs_, "%s", strbuf_cstr(&o)); strbuf_free(&o); }
         pframe f = { fr[i].node, 0, 0, fr[i].x, fr[i].y, fr[i].w, fr[i].h };
         const char *doc = dom_node_atom(&p->d, fr[i].node) == T_iframe ? dom_get_attribute(&p->d, fr[i].node, "srcdoc") : 0;
@@ -1113,7 +1230,7 @@ static int list_rows(page *p, uint32_t n);
 static void list_set_top(page *p, uint32_t n, int top);
 static const char *cb_file_name(void *ctx, uint32_t node);
 static void sticky_update(page *p, int sx, int sy) { if (p->have_L && lb_sticky(&p->L, sx * 64, sy * 64)) p->rects_ok = 0; }
-int page_render(page *p, canvas *cv, int sx, int sy) {
+static int page_render_impl(page *p, canvas *cv, int sx, int sy) {
     page_sync(p); if (!p->have_L) return 0; sticky_update(p, sx, sy); frames_update(p); p->repaint = 0; p->scrolled = 0;
     renv e; memset(&e, 0, sizeof e); e.ctx = p; e.draw_image = cb_draw_image; e.image_dims = cb_image_dims; e.draw_image_region = cb_draw_region; e.draw_media = cb_draw_media; e.media_state = cb_media_state; e.control_caret = cb_control_caret; e.list_top = cb_list_top; e.file_name = cb_file_name; e.text_selection = cb_text_selection;
     if (p->sel_on && p->L.frags.len != p->sel_frags) p->sel_on = 0;
@@ -1130,7 +1247,7 @@ int page_render(page *p, canvas *cv, int sx, int sy) {
     }
     return 1;
 }
-int page_render_view(page *p, canvas *cv, int sx, int sy) {
+static int page_render_view_impl(page *p, canvas *cv, int sx, int sy) {
     page_sync(p);
     int dy = sy - p->view_sy, n = dy < 0 ? -dy : dy;
     if (p->view_px == cv->px && p->view_w == cv->w && p->view_h == cv->h && p->view_sx == sx && n && n < cv->h * 3 / 4 &&
@@ -1163,7 +1280,7 @@ static const struct cstyle *other_doc_style(page *p, uint32_t root, uint32_t nod
     if (p->have_s2) cs_free(&p->s2);
     int vw = 1, vh = 1;
     for (int i = 0; i < p->ndframes; i++) if (p->dframes[i][0] == root) { double r[4]; page_sync(p); if (page_node_rect(p, p->dframes[i][1], r)) { if (r[2] >= 1) vw = (int)r[2]; if (r[3] >= 1) vh = (int)r[3]; } break; }
-    cs_init(&p->s2); p->have_s2 = 1; p->s2.vw = vw; p->s2.vh = vh; cs_ua_sheet(&p->s2, 0); doc_sheets(p, &p->s2, root);
+    cs_init(&p->s2); p->have_s2 = 1; p->s2.vw = (int)(vw / cs_zoom + 0.5f); p->s2.vh = (int)(vh / cs_zoom + 0.5f); cs_ua_sheet(&p->s2, 0); doc_sheets(p, &p->s2, root);
     if (!cs_style_subtree(&p->s2, &p->d, root, p->o.js)) return 0;
     uint32_t id = cs_node_style(&p->s2, node); return id ? cs_style(&p->s2, id) : 0;
 }
@@ -1190,7 +1307,7 @@ static struct msblk *ms_block(mstream *s, long long idx) {
     for (int i = 0; i < MS_SLOTS; i++) { struct msblk *b = &s->b[i]; if ((b->f || b->data) && b->idx == idx) { b->used = ++s->clock; return b; } if (!v || (!b->f && !b->data) || (v->f || v->data ? b->used < v->used : 0)) v = b; }
     fetch_release(v->f); free(v->data); memset(v, 0, sizeof *v);
     char range[96]; snprintf(range, sizeof range, "Range: bytes=%lld-%lld\r\n", idx * MS_BLOCK, (idx + 1) * MS_BLOCK - 1);
-    v->idx = idx; v->used = ++s->clock; v->f = fetch_start_h(s->url, s->p->o.user_agent, jarbox_of(s->p), 0, 0, 0, 0, range); return v->f ? v : 0;
+    v->idx = idx; v->used = ++s->clock; v->f = !url_allowed(s->p, s->url) ? 0 : fetch_start_h(s->url, agent(s->p), jarbox_of(s->p), 0, 0, 0, 0, range); return v->f ? v : 0;
 }
 static int ms_take(mstream *s, struct msblk *b) {
     if (b->data) return 1; fetch *f = b->f; if (!f) return 0; plat_flag_wait(&f->done);
@@ -1288,7 +1405,7 @@ static int cb_draw_media(void *ctx, uint32_t node, canvas *cv, int x, int y, int
     return draw_scaled(cv, &f, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh, clip);
 }
 static void media_set_playing(page *p, struct pmedia *e, int on) {
-    if (p->o.play_external) {
+    if (p->o.play_external && !(e->src && !strncmp(e->src, "blob:mse/", 9))) {
         if (!e->external) {
             if (!on || !e->src || !*e->src || strcmp(dom_node_name(&p->d, e->node), "video")) return;
             char *u = abs_url(p, e->src); int taken = u && p->o.play_external(p->o.ui, u); free(u); if (!taken) return;
@@ -1330,6 +1447,16 @@ static int mse_tick(page *p, struct pmedia *e, double ms) {
     if (e->stalled) { e->stalled = 0; e->events |= PM_PLAY; media_audio_seek(e->m, e->t); }
     e->t = next < end ? next : end; p->repaint = 1; return 1;
 }
+static int stream_ready(struct pmedia *e) {
+    mstream *s = e->st; if (!s || s->whole || s->size <= 0 || e->dur <= 0) return 1;
+    long long idx = (long long)((double)s->size * (e->t / e->dur) / MS_BLOCK), last = (s->size - 1) / MS_BLOCK; int ok = 1;
+    if (idx > last) idx = last;
+    for (int i = 0; i <= MS_AHEAD && idx + i <= last; i++) {
+        struct msblk *b = ms_block(s, idx + i); if (!b) { if (i < 2) ok = 0; continue; }
+        if (i < 2 && !b->data && b->f && !plat_flag_get(&b->f->done)) ok = 0;
+    }
+    return ok;
+}
 static int media_tick(page *p, double ms) {
     int r = 0;
     for (int i = 0; i < p->nmedia; i++) {
@@ -1337,7 +1464,11 @@ static int media_tick(page *p, double ms) {
         if (e->st && !e->tried) { media_load(p, e); if (e->tried) { if (!e->m) e->playing = 0; page_mark_dirty(p); r = 1; } }
         if (e->fresh) e->fresh = 0;
         else if (e->m && !strncmp(e->src, "blob:mse/", 9)) r |= mse_tick(p, e, ms);
+        else if (e->playing && e->m && ms > 0 && !stream_ready(e)) {
+            if (!e->stalled) { e->stalled = 1; e->events |= PM_WAITING; } r = 1;
+        }
         else if (e->playing && e->m && ms > 0) {
+            if (e->stalled) { e->stalled = 0; e->events |= PM_PLAY; media_audio_seek(e->m, e->t); }
             e->t += ms / 1000; p->repaint = 1; r = 1;
             if (e->dur > 0 && e->t >= e->dur) { if (e->loop) { e->t = 0; media_audio_seek(e->m, 0); } else { e->t = e->dur; e->playing = 0; e->ended = 1; e->events |= PM_ENDED | PM_PAUSE; } }
         }
@@ -1350,13 +1481,15 @@ static int media_tick(page *p, double ms) {
     }
     return r;
 }
+size_t page_js_heap(const page *p) { return p && p->js ? js_heap_bytes(p->js->J) : 0; }
+size_t page_js_ast(const page *p) { return p && p->js ? js_ast_bytes(p->js->J) : 0; }
 int page_media_audio(page *p, int16_t *out, int frames) {
     int any = 0; memset(out, 0, (size_t)frames * 4);
     for (int i = 0; i < p->nframes; i++) any |= page_media_audio(p->frames[i].pg, out, frames) > 0;
     for (int i = 0; i < p->nmedia; i++) {
         struct pmedia *e = &p->media[i]; if (!e->playing || !e->m || !e->has_audio || e->muted || e->stalled) continue;
         double drift = media_audio_pos(e->m) - e->t; if (drift < -0.5 || drift > 1.0) media_audio_seek(e->m, e->t);
-        int16_t tmp[2048]; int done = 0;
+        int16_t tmp[4096]; int done = 0;
         while (done < frames) { int want = frames - done > 1024 ? 1024 : frames - done, got = media_audio(e->m, tmp, want); if (got <= 0) break;
             for (int k = 0; k < got * 2; k++) { int v = out[done * 2 + k] + (int)(tmp[k] * e->vol); out[done * 2 + k] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
             done += got; }
@@ -1563,7 +1696,7 @@ static int hit_layer(page *p, uint32_t n) {
     int pos = 0, z = 0;
     for (uint32_t a = n; a && dom_node_kind(&p->d, a) == DOM_ELEMENT; a = dom_composed_parent(&p->d, a)) {
         const cstyle *ac = page_cstyle(p, a); if (!ac) continue;
-        if (ac->position != POS_STATIC) { if (!pos) pos = 4; if (!ac->z_auto) z = ac->z_index; }
+        if (ac->position != POS_STATIC) { if (!pos) pos = 4; if (ac->position == POS_FIXED || ac->sticky) z = ac->z_auto ? 0 : ac->z_index; else if (!ac->z_auto) z = ac->z_index; }
         else if (ac->floatp != FL_NONE && !pos && layer < 1) layer = 1;
     }
     if (z > 1000000) z = 1000000;
@@ -1578,12 +1711,17 @@ static int not_clipped(page *p, uint32_t n, int x, int y) {
     }
     return 1;
 }
-uint32_t page_hit_test(page *p, int x, int y) {
+static int in_fixed(page *p, uint32_t n) {
+    for (; n && dom_node_kind(&p->d, n) == DOM_ELEMENT; n = dom_composed_parent(&p->d, n)) { const cstyle *c = page_cstyle(p, n); if (c && c->position == POS_FIXED) return 1; }
+    return 0;
+}
+uint32_t page_hit_test(page *p, int px, int py) {
+    int scx, scy; page_scroll(p, &scx, &scy);
     if (!rects_ready(p)) return 0; uint32_t best = 0, n = dom_document_node(&p->d); int top = -0x7fffffff;
     for (;;) {
         uint32_t c = dom_first_child(&p->d, n);
         if (c) n = c; else { while (n && !dom_next_sibling(&p->d, n)) n = dom_parent(&p->d, n); if (!n) break; n = dom_next_sibling(&p->d, n); }
-        if (n < p->nrects && p->rects[n].set) { const nrect *r = &p->rects[n]; const cstyle *cs = page_cstyle(p, n); if (x >= r->x && y >= r->y && x < r->x + r->w && y < r->y + r->h && (!cs || (cs->visibility == VIS_VISIBLE && !cs->pointer_none)) && not_clipped(p, n, x, y)) { int l = hit_layer(p, n); if (l >= top) { top = l; best = n; } } }
+        if (n < p->nrects && p->rects[n].set) { const nrect *r = &p->rects[n]; const cstyle *cs = page_cstyle(p, n); int fx = (scx || scy) && in_fixed(p, n), x = px - (fx ? scx : 0), y = py - (fx ? scy : 0); if (x >= r->x && y >= r->y && x < r->x + r->w && y < r->y + r->h && (!cs || (cs->visibility == VIS_VISIBLE && !cs->pointer_none)) && not_clipped(p, n, x, y)) { int l = hit_layer(p, n); if (l >= top) { top = l; best = n; } } }
     }
     return best;
 }
@@ -1597,7 +1735,7 @@ int page_busy(page *p) {
     return p->js_stop = p->o.on_busy(p->o.ui) != 0;
 }
 uint32_t page_ops_limit(page *p) { return p->o.js_ops_limit ? p->o.js_ops_limit : 50u * 1000 * 1000; }
-const char *page_user_agent(page *p) { if (ua_override()) return ua_override(); return p->o.user_agent ? p->o.user_agent : "Mozilla/5.0 (compatible; Parallax)"; }
+const char *page_user_agent(page *p) { if (ua_override()) return ua_override(); return agent(p) ? agent(p) : "Mozilla/5.0 (compatible; Parallax)"; }
 static void cookie_scope(page *p, char *host, size_t hcap, char *path, size_t pcap, int *https) {
     const char *u = origin_url(p); *https = !strncasecmp(u, "https:", 6); host[0] = 0; snprintf(path, pcap, "/");
     url pu; url_init(&pu); if (is_net(u) && url_parse(&pu, 0, u)) { snprintf(host, hcap, "%s", strbuf_cstr(&pu.host)); if (pu.path.len) snprintf(path, pcap, "%s", strbuf_cstr(&pu.path)); } url_free(&pu);
@@ -1659,20 +1797,24 @@ static page *nav_source(page *p) {
 const char *page_pending_url(page *p, const char **body) { if (p->js && p->js->nav_delta) { int t = p->hpos + p->js->nav_delta; if (t >= 0 && t < p->nhist) return p->hist[t]; }
     page *s = nav_source(p); if (!s) return 0; if (body) *body = s->nav_post ? strbuf_cstr(&s->nav_body) : 0; return s->nav_url; }
 static int go(page *dst, const char *from, const char *u, const char *post, uint32_t plen, const char *ctype) {
-    size_t a = strcspn(u, "#"), b = strcspn(dst->url, "#"); if (!post && u[a] == '#' && a == b && !strncmp(u, dst->url, a)) { char old[2048]; snprintf(old, sizeof old, "%s", dst->url); snprintf(dst->url, sizeof dst->url, "%s", u); hist_push(dst, u); scroll_fragment(dst); if (dst->js && strcmp(old, u)) jsx_fire_hashchange(dst->js, old, u); return 0; }
+    size_t a = strcspn(u, "#"), b = strcspn(dst->url, "#"); if (!post && u[a] == '#' && a == b && !strncmp(u, dst->url, a)) { char old[4096]; snprintf(old, sizeof old, "%s", dst->url); snprintf(dst->url, sizeof dst->url, "%s", u); hist_push(dst, u); scroll_fragment(dst); if (dst->js && strcmp(old, u)) jsx_fire_hashchange(dst->js, old, u); return 0; }
     if (is_net(from) && !strncasecmp(u, "file:", 5)) return 0;
     if (post && is_net(u)) return nav_begin(dst, u, ctype, post, plen);
     int ok = page_load(dst, u); if (ok && !dst->nav && strchr(u, '#')) { snprintf(dst->url, sizeof dst->url, "%s", u); scroll_fragment(dst); } return ok;
 }
-int page_follow(page *p) {
+void page_drop_pending(page *p) {
+    if (p->js) p->js->nav_delta = 0;
+    page *s = nav_source(p); if (s) { s->nav_pending = 0; s->nav_target[0] = 0; }
+}
+static int page_follow_impl(page *p) {
     if (p->js && p->js->nav_delta) { int d = p->js->nav_delta; p->js->nav_delta = 0; return page_history(p, d); }
     page *s = nav_source(p); if (!s) return 0; s->nav_pending = 0; page *dst = nav_dest(s);
-    char u[2048], from[2048]; snprintf(u, sizeof u, "%s", s->nav_url); snprintf(from, sizeof from, "%s", s->url); s->nav_target[0] = 0;
+    char u[4096], from[4096]; snprintf(u, sizeof u, "%s", s->nav_url); snprintf(from, sizeof from, "%s", s->url); s->nav_target[0] = 0;
     strbuf body; strbuf_init(&body, MEM_NET); int post = s->nav_post; if (post) strbuf_append(&body, strbuf_cstr(&s->nav_body), s->nav_body.len);
     char ctype[96]; snprintf(ctype, sizeof ctype, "%s", s->nav_ctype);
     int r = go(dst, from, u, post ? strbuf_cstr(&body) : 0, body.len, ctype); strbuf_free(&body); return r;
 }
-int page_click_node(page *p, uint32_t node) { if (!p->js) return 0; return jsx_dispatch(p->js, node, "click", 0, 0, 0, 0, 0); }
+static int page_click_node_impl(page *p, uint32_t node) { if (!p->js) return 0; return jsx_dispatch(p->js, node, "click", 0, 0, 0, 0, 0); }
 static int area_coords(const char *s, double *v, int max, double w, double h) {
     int n = 0; while (s && *s && n < max) { while (*s && (isspace((unsigned char)*s) || *s == ',')) s++; if (!*s) break; char *e; double x = strtod(s, &e); if (e == s) break; s = e; if (*s == '%') { x = x * (n & 1 ? h : w) / 100.0; s++; } v[n++] = x; while (*s && *s != ',' && !isspace((unsigned char)*s)) s++; }
     return n;
@@ -1818,7 +1960,7 @@ static void colour_choose(page *p, uint32_t n) {
     }
     free(now);
 }
-void page_pointer(page *p, int type, int x, int y) { input_seen();
+static void page_pointer_impl(page *p, int type, int x, int y) { input_seen();
     frames_update(p);
     for (int i = p->nframes - 1; i >= 0; i--) { pframe *f = &p->frames[i]; if (x >= f->x && y >= f->y && x < f->x + f->w && y < f->y + f->h) { int sx = 0, sy = 0; page_scroll(f->pg, &sx, &sy); page_pointer(f->pg, type, x - f->x + sx, y - f->y + sy); frames_update(p); return; } }
     if (!p->js) return; uint32_t n = element_at(p, x, y); int sx, sy; page_scroll(p, &sx, &sy); int cx = x - sx, cy = y - sy;
@@ -1853,22 +1995,25 @@ void page_pointer(page *p, int type, int x, int y) { input_seen();
         if (d == n && !dragged && jsx_dispatch(p->js, n, "click", cx, cy, 0, 0, 0) && is_media_el(p, n)) media_click(p, n, x, y);
     }
 }
-void page_click(page *p, int x, int y) { input_seen(); page_pointer(p, 1, x, y); page_pointer(p, 2, x, y); }
-int page_editing(page *p) {
-    for (int i = 0; i < p->nframes; i++) if (page_editing(p->frames[i].pg)) return 1;
+static void page_click_impl(page *p, int x, int y) { input_seen(); page_pointer(p, 1, x, y); page_pointer(p, 2, x, y); }
+static int focus_editable(page *p) {
     uint32_t n = p->js ? p->js->focus : 0; if (!n || dom_node_kind(&p->d, n) != DOM_ELEMENT) return 0;
     uint32_t t = dom_node_atom(&p->d, n); if (dom_get_attribute(&p->d, n, "disabled") || dom_get_attribute(&p->d, n, "readonly")) return 0;
-    if (t == T_textarea) return 1; if (t != T_input) return dom_get_attribute(&p->d, n, "contenteditable") != 0;
+    if (t == T_textarea) return 1; if (t != T_input) { const char *ce = dom_get_attribute(&p->d, n, "contenteditable"); return ce && strcasecmp(ce, "false"); }
     static const char *const not_text[] = { "button", "submit", "reset", "checkbox", "radio", "image", "file", "range", "color", "hidden" };
     const char *ty = dom_get_attribute(&p->d, n, "type"); for (size_t i = 0; ty && i < sizeof not_text / sizeof *not_text; i++) if (!strcasecmp(ty, not_text[i])) return 0;
     return 1;
+}
+int page_editing(page *p) {
+    for (int i = 0; i < p->nframes; i++) if (page_editing(p->frames[i].pg)) return 1;
+    return focus_editable(p);
 }
 void page_set_options(page *p, const page_opts *o) {
     uint32_t max = p->o.img_max_px; size_t budget = p->o.img_budget; p->o = *o; if (!p->o.img_max_px) p->o.img_max_px = max; if (!p->o.img_budget) p->o.img_budget = budget;
     for (int i = 0; i < p->nframes; i++) page_set_options(p->frames[i].pg, o);
 }
 static page *focus_page(page *p) { for (int i = 0; i < p->nframes; i++) { page *f = focus_page(p->frames[i].pg); if (f->js && f->js->focus) return f; } return p; }
-int page_key(page *p, int keycode, int ch, int mods, int down) {
+static int page_key_impl(page *p, int keycode, int ch, int mods, int down) {
     input_seen();
     page *f = focus_page(p); if (!f->js) return 0; int r = jsx_key(f->js, keycode, ch, mods, down); uint32_t n = f->js->focus;
     if (down && keycode >= 37 && keycode <= 40 && !mods && is_input_type(f, n, "range")) { range_set(f, n, 0, keycode == 37 || keycode == 40 ? -1 : 1); jsx_dispatch(f->js, n, "change", 0, 0, 0, 0, 0); return 1; }
@@ -1891,7 +2036,13 @@ static int wheel_in(page *p, int x, int y, int dx, int dy) {
     if (!f && wheel_element(p, element_at(p, x, y), dx, dy)) return 1;
     page_scroll(p, &sx, &sy); page_set_scroll(p, sx + dx, sy + dy); page_scroll(p, &nx, &ny); if (nx == sx && ny == sy) return 0; p->scrolled = 1; return 1;
 }
-void page_wheel(page *p, int x, int y, int dx, int dy) { input_seen(); frames_update(p); wheel_in(p, x, y, dx, dy); }
+static void page_wheel_impl(page *p, int x, int y, int dx, int dy) { input_seen(); frames_update(p); wheel_in(p, x, y, dx, dy); }
+int page_editable_at(page *p, int x, int y) {
+    pframe *f = frame_at(p, x, y); if (f) { int sx, sy; page_scroll(f->pg, &sx, &sy); return page_editable_at(f->pg, x - f->x + sx, y - f->y + sy); }
+    if (!p->have_dom || !focus_editable(p)) return 0;
+    for (uint32_t n = element_at(p, x, y); n && dom_node_kind(&p->d, n) == DOM_ELEMENT; n = dom_composed_parent(&p->d, n)) if (n == p->js->focus) return 1;
+    return 0;
+}
 int page_link_at(page *p, int x, int y, char *out, int cap) {
     pframe *f = frame_at(p, x, y); if (f) { int sx, sy; page_scroll(f->pg, &sx, &sy); return page_link_at(f->pg, x - f->x + sx, y - f->y + sy, out, cap); }
     if (!p->have_dom) return 0;
@@ -1904,7 +2055,9 @@ int page_link_at(page *p, int x, int y, char *out, int cap) {
 int page_focus_rect(page *p, double r[4]) {
     for (int i = 0; i < p->nframes; i++) { pframe *f = &p->frames[i]; if (page_focus_rect(f->pg, r)) { int sx, sy; page_scroll(f->pg, &sx, &sy); r[0] += f->x - sx; r[1] += f->y - sy; return 1; } }
     if (!p->js || !p->js->focus || dom_node_kind(&p->d, p->js->focus) != DOM_ELEMENT) return 0;
-    return page_node_rect(p, p->js->focus, r);
+    if (!page_node_rect(p, p->js->focus, r)) return 0;
+    if (in_fixed(p, p->js->focus)) { int sx, sy; page_scroll(p, &sx, &sy); r[0] += sx; r[1] += sy; }
+    return 1;
 }
 void page_scroll(const page *p, int *x, int *y) { *x = p->js ? p->js->scroll_x : 0; *y = p->js ? p->js->scroll_y : 0; }
 void page_set_scroll(page *p, int x, int y) {
@@ -1966,7 +2119,8 @@ static int script_tick(page *p, double ms) {
     return r;
 }
 static int geometry_step(page *p);
-int page_tick(page *p, double ms) { if (p->nmsg) { msgs_deliver(p); page_mark_dirty(p); } if (p->css_wait && current_sig(p) != p->sheet_sig) { p->css_wait = 0; page_mark_dirty(p); } int r = script_tick(p, ms); r |= geometry_step(p); r |= media_tick(p, ms); r |= images_arrived(p, ms);
+static int page_tick_impl(page *p, double ms) { if (p->resized) { p->resized = 0; if (p->js) { page_sync(p); jsx_fire_resize(p->js); } } if (p->nmsg) { msgs_deliver(p); page_mark_dirty(p); } if (p->css_wait && sig_only(p) != p->sheet_sig) { p->css_wait = 0; page_mark_dirty(p); } if (p->font_wait && faces_arrived(p)) { p->font_wait = 0; page_mark_dirty(p); } uint64_t tk0 = plat_now_ms(); int r = script_tick(p, ms); uint64_t tk1 = plat_now_ms(); r |= geometry_step(p); uint64_t tk2 = plat_now_ms(); r |= media_tick(p, ms); uint64_t tk3 = plat_now_ms(); r |= images_arrived(p, ms); uint64_t tk4 = plat_now_ms();
+    if (timing() && tk4 - tk0 >= 40) fprintf(stderr, "[tick] script %u geometry %u media %u images %u ms\n", (unsigned)(tk1 - tk0), (unsigned)(tk2 - tk1), (unsigned)(tk3 - tk2), (unsigned)(tk4 - tk3));
     if (ms > 0) { double before = p->clock_ms; p->clock_ms += ms; for (int i = 0; i < p->nimg; i++) if (p->imgs[i].ok && p->imgs[i].im.nframes > 1 && anim_frame(&p->imgs[i].im, before, 0) != anim_frame(&p->imgs[i].im, p->clock_ms, 0)) { p->repaint = 1; r = 1; } } for (int i = 0; i < p->nframes; i++) r |= page_tick(p->frames[i].pg, ms); frames_update(p); return r; }
 double page_next_timer_ms(page *p) { double t = p->js && jsx_has_pending_timers(p->js) ? jsx_next_timer_ms(p->js) : -1;
     if (p->nmsg && p->js && !p->nav) t = 0;
@@ -1976,7 +2130,7 @@ double page_next_timer_ms(page *p) { double t = p->js && jsx_has_pending_timers(
     for (int i = 0; i < p->nmedia; i++) if ((p->media[i].playing || p->media[i].events) && (t < 0 || t > 33)) t = 33;
     for (int i = 0; i < p->nimg; i++) { double nx = -1; if (p->imgs[i].ok) anim_frame(&p->imgs[i].im, p->clock_ms, &nx); if (nx >= 0 && (t < 0 || nx < t)) t = nx; }
     for (int i = 0; i < p->nframes; i++) { double c = page_next_timer_ms(p->frames[i].pg); if (c >= 0 && (t < 0 || c < t)) t = c; } return t; }
-int page_eval(page *p, const char *src, char *out, int cap) {
+static int page_eval_impl(page *p, const char *src, char *out, int cap) {
     if (!p->js) return 0; JS *J = p->js->J; jv r; J->ops = 0; int e = js_run(J, src, (uint32_t)strlen(src), &r);
     if (out && cap) { out[0] = 0; if (e) js_exc_text(J, out, (uint32_t)cap); else js_to_cstr(J, r, out, (uint32_t)cap); }
     J->exc = JV_UNDEF; return !e;
@@ -1984,6 +2138,30 @@ int page_eval(page *p, const char *src, char *out, int cap) {
 dom_document *page_dom(page *p) { return &p->d; }
 layout *page_layout_ptr(page *p) { return &p->L; }
 const char *page_url(const page *p) { return p->url; }
+const char *page_charset(const page *p) { return p->charset; }
 const char *page_title(page *p) { return p->title; }
-void page_close(page *p) { if (!p) return; page_load_cancel(p); drop_doc(p); if (p->jb) { jar_release(p->jb); strbuf_free(&p->cookie_text); } for (int i = 0; i < p->nhist; i++) { free(p->hist[i]); free(p->hstate[i]); } for (int i = 0; i < p->nstores; i++) { free(p->stores[i].origin); web_storage_free(&p->stores[i].area[0]); web_storage_free(&p->stores[i].area[1]); } free(p->stores); vec_free(&p->borders, sizeof(int[4])); strbuf_free(&p->nav_body); free(p); }
+void page_close(page *p) { if (!p) return; page_load_cancel(p); drop_doc(p); if (p->jb) { jar_release(p->jb); strbuf_free(&p->cookie_text); } for (int i = 0; i < p->nhist; i++) { free(p->hist[i]); free(p->hstate[i]); } for (int i = 0; i < p->nstores; i++) { free(p->stores[i].origin); web_storage_free(&p->stores[i].area[0]); web_storage_free(&p->stores[i].area[1]); } free(p->stores); vec_free(&p->borders, sizeof(int[4])); strbuf_free(&p->nav_body); free(p->sig_list); free(p); }
 void domjs_stress(page *p) { if (p->js) { p->js->J->gc_stress = 1; p->js->J->gc_threshold = 0; } }
+static void oom_recover(page *t) {
+    t->oomed = 1; t->js_stop = 1;
+    oom_frame f;
+    if (!setjmp(f.jb)) { oom_push_(&f); drop_doc(t); oom_leave(&f); } else oom_leave(&f);
+    snprintf(g_load_error, sizeof g_load_error, "out of memory: the page was stopped");
+}
+int page_load(page *p, const char *in) { page *t = top_of(p); t->oomed = 0; if (oom_active()) return page_load_impl(p, in); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_load_impl(p, in); oom_leave(&f); return r; }
+int page_load_poll(page *p) { page *t = top_of(p); if (t->oomed) return 0; if (oom_active()) return page_load_poll_impl(p); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_load_poll_impl(p); oom_leave(&f); return r; }
+int page_set_html(page *p, const char *url, const char *html, uint32_t len) { page *t = top_of(p); t->oomed = 0; if (oom_active()) return page_set_html_impl(p, url, html, len); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_set_html_impl(p, url, html, len); oom_leave(&f); return r; }
+int page_layout(page *p, int w, int h) { page *t = top_of(p); if (t->oomed) return 0; if (oom_active()) return page_layout_impl(p, w, h); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_layout_impl(p, w, h); oom_leave(&f); return r; }
+int page_render(page *p, canvas *cv, int scroll_x, int scroll_y) { page *t = top_of(p); if (t->oomed) return 0; if (oom_active()) return page_render_impl(p, cv, scroll_x, scroll_y); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_render_impl(p, cv, scroll_x, scroll_y); oom_leave(&f); return r; }
+int page_render_view(page *p, canvas *cv, int scroll_x, int scroll_y) { page *t = top_of(p); if (t->oomed) return 0; if (oom_active()) return page_render_view_impl(p, cv, scroll_x, scroll_y); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_render_view_impl(p, cv, scroll_x, scroll_y); oom_leave(&f); return r; }
+void page_click(page *p, int x, int y) { page *t = top_of(p); if (t->oomed) return; if (oom_active()) { page_click_impl(p, x, y); return; } oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return; } oom_push_(&f); page_click_impl(p, x, y); oom_leave(&f); }
+void page_pointer(page *p, int type, int x, int y) { page *t = top_of(p); if (t->oomed) return; if (oom_active()) { page_pointer_impl(p, type, x, y); return; } oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return; } oom_push_(&f); page_pointer_impl(p, type, x, y); oom_leave(&f); }
+int page_key(page *p, int keycode, int ch, int mods, int down) { page *t = top_of(p); if (t->oomed) return 0; if (oom_active()) return page_key_impl(p, keycode, ch, mods, down); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_key_impl(p, keycode, ch, mods, down); oom_leave(&f); return r; }
+void page_wheel(page *p, int x, int y, int dx, int dy) { page *t = top_of(p); if (t->oomed) return; if (oom_active()) { page_wheel_impl(p, x, y, dx, dy); return; } oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return; } oom_push_(&f); page_wheel_impl(p, x, y, dx, dy); oom_leave(&f); }
+int page_tick(page *p, double elapsed_ms) { page *t = top_of(p); if (t->oomed) return 0; if (oom_active()) return page_tick_impl(p, elapsed_ms); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_tick_impl(p, elapsed_ms); oom_leave(&f); return r; }
+int page_eval(page *p, const char *src, char *out, int cap) { page *t = top_of(p); if (t->oomed) return 0; if (oom_active()) return page_eval_impl(p, src, out, cap); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_eval_impl(p, src, out, cap); oom_leave(&f); return r; }
+int page_follow(page *p) { page *t = top_of(p); t->oomed = 0; if (oom_active()) return page_follow_impl(p); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_follow_impl(p); oom_leave(&f); return r; }
+int page_history(page *p, int delta) { page *t = top_of(p); t->oomed = 0; if (oom_active()) return page_history_impl(p, delta); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_history_impl(p, delta); oom_leave(&f); return r; }
+int page_click_node(page *p, uint32_t node) { page *t = top_of(p); if (t->oomed) return 0; if (oom_active()) return page_click_node_impl(p, node); oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return 0; } oom_push_(&f); int r = page_click_node_impl(p, node); oom_leave(&f); return r; }
+void page_sync(page *p) { page *t = top_of(p); if (t->oomed) return; if (oom_active()) { page_sync_impl(p); return; } oom_frame f; if (setjmp(f.jb)) { oom_recover(t); return; } oom_push_(&f); page_sync_impl(p); oom_leave(&f); }
+int page_oom(const page *p) { while (p->parent) p = p->parent; return p->oomed; }

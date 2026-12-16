@@ -1,4 +1,5 @@
 #include "media.h"
+#include "../paint/font.h"
 #include "nest.h"
 #include "cssvalues.h"
 #include "style.h"
@@ -148,11 +149,22 @@ const char *cs_extra(const cs_set *s, uint32_t off) { return off && off < s->ext
 
 void cs_init(cs_set *s) {
     memset(s, 0, sizeof *s);
+    s->alias_h.keys.tag = s->alias_r.keys.tag = MEM_STYLE;
     vec_init(&s->rules, MEM_STYLE); vec_init(&s->decls, MEM_STYLE); vec_init(&s->comps, MEM_STYLE); vec_init(&s->attrs, MEM_STYLE); vec_init(&s->pseudos, MEM_STYLE); vec_init(&s->subs, MEM_STYLE); vec_init(&s->layers, MEM_STYLE); vec_init(&s->vlayers, MEM_STYLE); vec_init(&s->vents, MEM_STYLE); vec_init(&s->exps, MEM_STYLE); vec_init(&s->xdecls, MEM_STYLE); strbuf_init(&s->varpool, MEM_STYLE); s->layermap.keys.tag = s->expmap.keys.tag = MEM_STYLE; vec_init(&s->pecand, MEM_STYLE);
     strbuf_init(&s->extra, MEM_STYLE);
     vec_init(&s->b_tag, MEM_STYLE); vec_init(&s->b_id, MEM_STYLE); vec_init(&s->b_cls, MEM_STYLE); vec_init(&s->b_all, MEM_STYLE); vec_init(&s->pe_rules, MEM_STYLE);
     vec_init(&s->styles, MEM_STYLE); vec_init(&s->node_style, MEM_STYLE); vec_init(&s->scr, MEM_STYLE);
     strbuf_append(&s->extra, "", 1);
+}
+uint32_t cs_scope_share(cs_set *s, uint32_t root, uint64_t h) {
+    uint32_t c = cs_map_get(&s->alias_h, &h, 8);
+    if (!c) { cs_map_put(&s->alias_h, &h, 8, root); return 0; }
+    if (c != root) cs_map_put(&s->alias_r, &root, 4, c);
+    return c != root ? c : 0;
+}
+uint32_t cs_canon_scope(const cs_set *s, uint32_t root) {
+    if (!root || !s->alias_r.n) return root;
+    uint32_t c = cs_map_get(&s->alias_r, &root, 4); return c ? c : root;
 }
 void cs_mark_parsed(cs_set *s) { s->extra_mark = s->extra.len; }
 void cs_reset_computed(cs_set *s) {
@@ -166,8 +178,10 @@ void cs_reset_computed(cs_set *s) {
 }
 void cs_free(cs_set *s) {
     vec_free(&s->rules, sizeof(crule)); vec_free(&s->decls, sizeof(cdecl_t)); vec_free(&s->comps, sizeof(scomp)); vec_free(&s->attrs, sizeof(sattr)); vec_free(&s->pseudos, sizeof(spseudo)); vec_free(&s->subs, sizeof(crule)); vec_free(&s->layers, 4); vec_free(&s->frames, 12); cs_var_free(s);
-    strbuf_free(&s->extra); vec_free(&s->b_tag, 8); vec_free(&s->b_id, 8); vec_free(&s->b_cls, 8); vec_free(&s->b_all, 4); vec_free(&s->pe_rules, 4); vec_free(&s->pecand, 4);
-    cs_styles_free(s); vec_free(&s->node_style, 4); vec_free(&s->scr, 16);
+    strbuf_free(&s->extra); free(s->intern); vec_free(&s->b_tag, 8); vec_free(&s->b_id, 8); vec_free(&s->b_cls, 8); vec_free(&s->b_all, 4); vec_free(&s->pe_rules, 4); vec_free(&s->pecand, 4);
+    for (int i = 0; i < s->nfaces; i++) free(s->faces[i].url);
+    cs_map_free(&s->alias_h); cs_map_free(&s->alias_r);
+    free(s->faces); cs_styles_free(s); vec_free(&s->node_style, 4); vec_free(&s->scr, 16);
     if (s->stab) mem_region_free(MEM_STYLE, s->stab, (size_t)s->stab_cap * 4);
     memset(s, 0, sizeof *s);
 }
@@ -218,7 +232,7 @@ static int parse_len(const vlist *vl, const vtok *t, int allow_pct, int allow_un
     default: { double vw = vl->l->vw > 0 ? vl->l->vw : 800, vh = vl->l->vh > 0 ? vl->l->vh : 600;
         px = t->num / 100.0 * (u == 9 ? vw : u == 10 ? vh : u == 11 ? (vw < vh ? vw : vh) : (vw > vh ? vw : vh)); break; }
     }
-    *a = len_clamp64(llround(px * 64)); *b = UN_PX; return 1;
+    *a = len_clamp64(llround(px * 64 * cs_zoom)); *b = UN_PX; return 1;
 }
 static const struct { const char *n; uint32_t c; } color_names[] = {
  {"aliceblue",0xf0f8ff},{"antiquewhite",0xfaebd7},{"aqua",0x00ffff},{"aquamarine",0x7fffd4},{"azure",0xf0ffff},{"beige",0xf5f5dc},{"bisque",0xffe4c4},
@@ -512,7 +526,7 @@ static int border_side(emit *e, const vlist *vl, int side ) {
 }
 static int font_family(emit *e, const vlist *vl, int from, int prop) {
     (void)prop;
-    char acc[512]; size_t al = 0; int fam = -1;
+    char acc[512]; size_t al = 0; int fam = -1, web = -1;
     int i = from; char cur[128]; size_t cl = 0;
     while (i <= vl->n) {
         if (i == vl->n || vl->v[i].type == T_COMMA) {
@@ -523,6 +537,7 @@ static int font_family(emit *e, const vlist *vl, int from, int prop) {
                     {"arial",FF_SANS},{"helvetica",FF_SANS},{"verdana",FF_SANS},{"tahoma",FF_SANS},{"trebuchet ms",FF_SANS},{"geneva",FF_SANS},{"lucida sans",FF_SANS},{"liberation sans",FF_SANS},{"comic sans ms",FF_SANS},
                     {"courier",FF_MONO},{"courier new",FF_MONO},{"lucida console",FF_MONO},{"monaco",FF_MONO},{"fixedsys",FF_MONO},{"terminal",FF_MONO},{"liberation mono",FF_MONO},
                     {"system-ui",FF_SANS},{"ui-sans-serif",FF_SANS},{"-apple-system",FF_SANS},{"blinkmacsystemfont",FF_SANS},{"segoe ui",FF_SANS},{"roboto",FF_SANS},{"inter",FF_SANS},{"open sans",FF_SANS},{"noto sans",FF_SANS},{"lato",FF_SANS},{"ubuntu",FF_SANS},{"cantarell",FF_SANS},{"oxygen",FF_SANS},{"droid sans",FF_SANS},{"helvetica neue",FF_SANS},{"source sans pro",FF_SANS},{"dejavu sans",FF_SANS},{"ui-monospace",FF_MONO},{"menlo",FF_MONO},{"consolas",FF_MONO},{"sfmono-regular",FF_MONO},{"sf mono",FF_MONO},{"source code pro",FF_MONO},{"fira code",FF_MONO},{"jetbrains mono",FF_MONO},{"dejavu sans mono",FF_MONO},{"ui-serif",FF_SERIF},{"linux libertine",FF_SERIF},{"source serif 4",FF_SERIF},{"noto serif",FF_SERIF} };
+                if (web < 0) web = strcasecmp(cur, "serif") && strcasecmp(cur, "sans-serif") && strcasecmp(cur, "monospace") && strcasecmp(cur, "cursive") && strcasecmp(cur, "fantasy") ? font_web_family(cur) : 0;
                 for (size_t k = 0; k < sizeof known / sizeof *known && fam < 0; k++) if (!strcasecmp(cur, known[k].n)) fam = known[k].f;
                 if (al + cl + 2 < sizeof acc) { memcpy(acc + al, cur, cl); al += cl; acc[al++] = ','; }
             }
@@ -536,7 +551,7 @@ static int font_family(emit *e, const vlist *vl, int from, int prop) {
     }
     if (!al) return 0;
     acc[al - 1] = 0;
-    put(e, P_FONT_FAMILY, K_KW, fam < 0 ? FF_SERIF : fam, (int32_t)cs_extra_add(e->s, acc, (uint32_t)al - 1));
+    put(e, P_FONT_FAMILY, K_KW, (fam < 0 ? FF_SERIF : fam) | (web > 0 ? web << 8 : 0), (int32_t)cs_extra_add(e->s, acc, (uint32_t)al - 1));
     return 1;
 }
 static int parse_content(emit *e, const vlist *vl, int from) {
@@ -994,10 +1009,10 @@ static int parse_sel_args(cs_set *s, lex *l, int rel, int forgiving, int *first_
 static int more_pseudo(const char *nm, spseudo *p, int *never_pe) {
     static const struct { const char *n; uint8_t kind; } t[] = {
         { "focus-within", SP_FOCUS_WITHIN }, { "valid", SP_VALID }, { "invalid", SP_INVALID }, { "in-range", SP_INRANGE }, { "out-of-range", SP_OUTRANGE }, { "placeholder-shown", SP_PLACEHOLDER_SHOWN }, { "required", SP_REQUIRED }, { "optional", SP_OPTIONAL }, { "read-only", SP_READONLY }, { "read-write", SP_READWRITE },
-        { "defined", SP_DEFINED }, { "popover-open", SP_POPOVER }, { "open", SP_OPEN }, { "any-link", SP_ANYLINK }, { "-webkit-any-link", SP_ANYLINK } };
+        { "defined", SP_DEFINED }, { "popover-open", SP_POPOVER }, { "open", SP_OPEN }, { "any-link", SP_ANYLINK }, { "-webkit-any-link", SP_ANYLINK }, { "heading", SP_HEADING } };
     static const char *const never[] = { "fullscreen", "modal", "autofill", "-webkit-autofill", "user-valid", "user-invalid", "indeterminate", "default", "playing", "paused", "picture-in-picture", "-moz-focusring", "host" };
     static const char *const pe[] = { "selection", "placeholder", "marker", "backdrop", "file-selector-button", "-webkit-input-placeholder", "-moz-placeholder", "-webkit-scrollbar", "-webkit-scrollbar-thumb", "-webkit-scrollbar-track", "-webkit-search-decoration", "-webkit-search-cancel-button", "-webkit-inner-spin-button", "-webkit-outer-spin-button", "-webkit-details-marker", "-moz-focus-inner", "details-content", "view-transition" };
-    for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (!strcasecmp(nm, t[i].n)) { p->kind = t[i].kind; return 1; }
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (!strcasecmp(nm, t[i].n)) { p->kind = t[i].kind; if (p->kind == SP_HEADING) p->a = 0x7e; return 1; }
     for (size_t i = 0; i < sizeof never / sizeof *never; i++) if (!strcasecmp(nm, never[i])) { p->kind = SP_NEVER; return 1; }
     for (size_t i = 0; i < sizeof pe / sizeof *pe; i++) if (!strcasecmp(nm, pe[i])) { p->kind = SP_NEVER; if (never_pe) *never_pe = 1; return 1; }
     return 0;
@@ -1049,7 +1064,7 @@ static int parse_selector(cs_set *s, lex *l, vec *comps_out, vec *attrs_out, int
                 if (n.type == T_IDENT || n.type == T_STR) at.val = extra_str(s, l, &n, n.type == T_STR); else { valid = 0; }
                 if (n.type == T_NUM || n.type == T_DIM) valid = 0;
                 do { next_tok(l, &n); } while (n.type == T_WS);
-                if (n.type == T_IDENT && n.e - n.s == 1 && strchr("isIS", l->p[n.s])) do { next_tok(l, &n); } while (n.type == T_WS);
+                { char fl[8]; if (n.type == T_IDENT && (tok_str(l, &n, fl, sizeof fl, 0), fl[0] && !fl[1] && strchr("isIS", fl[0]))) { at.flag = (fl[0] == 'i' || fl[0] == 'I') ? 1 : 2; do { next_tok(l, &n); } while (n.type == T_WS); } }
                 if (n.type != T_RBRACK) { valid = 0; while (n.type != T_RBRACK && n.type != T_EOF) next_tok(l, &n); }
             } else { valid = 0; while (n.type != T_RBRACK && n.type != T_EOF) next_tok(l, &n); }
             if (valid) { if (!cur.nattr) cur.attr = attrs_out->len; sattr *p = vec_push(attrs_out, sizeof(sattr)); if (p) { *p = at; cur.nattr++; } }
@@ -1086,6 +1101,19 @@ static int parse_selector(cs_set *s, lex *l, vec *comps_out, vec *attrs_out, int
                     if (!where) { a += sp >> 16; b += (sp >> 8) & 255; c += sp & 255; }
                     if (!add_cond(s, &cur, p)) valid = 0;
                     have_comp = 1; break; }
+                if (!strcasecmp(nm, "heading")) {
+                    spseudo p; memset(&p, 0, sizeof p); p.kind = SP_HEADING;
+                    uint32_t from = l->i; while (l->i < l->n && l->p[l->i] != ')' && l->p[l->i] != '{') l->i++;
+                    char arg[96]; uint32_t an = l->i - from; if (an >= sizeof arg || l->i >= l->n || l->p[l->i] != ')') { valid = 0; have_comp = 1; break; }
+                    memcpy(arg, l->p + from, an); arg[an] = 0; l->i++;
+                    int ok = 1; char *it = arg;
+                    while (ok && it) {
+                        char *comma = strchr(it, ','); if (comma) *comma = 0;
+                        int32_t ea = 0, eb = 0; if (!parse_nth(it, &ea, &eb)) { ok = 0; break; }
+                        it = comma ? comma + 1 : 0;
+                        for (int lv = 1; lv <= 6; lv++) { int hit = 0; if (!ea) hit = lv == eb; else { int32_t k = lv - eb; hit = k % ea == 0 && k / ea >= 0; } if (hit) p.a |= 1 << lv; }
+                    }
+                    if (!ok || !add_cond(s, &cur, p)) valid = 0; b++; have_comp = 1; break; }
                 if (!strncasecmp(nm, "nth-", 4)) {
                     spseudo p; memset(&p, 0, sizeof p); p.kind = SP_NTH;
                     if (!strcasecmp(nm, "nth-last-child")) p.flags = 1; else if (!strcasecmp(nm, "nth-of-type")) p.flags = 2; else if (!strcasecmp(nm, "nth-last-of-type")) p.flags = 3; else if (strcasecmp(nm, "nth-child")) p.kind = SP_NEVER;
@@ -1177,6 +1205,53 @@ static int container_matches(const char *q, int vw, int vh) {
     b[n] = 0; return n && cs_media_matches(b, vw, vh);
 }
 
+static void face_value(const lex *l, uint32_t from, uint32_t to, char *out, size_t cap) {
+    while (from < to && isspace((unsigned char)l->p[from])) from++;
+    while (to > from && isspace((unsigned char)l->p[to - 1])) to--;
+    if (to - from >= 2 && (l->p[from] == '"' || l->p[from] == '\'') && l->p[to - 1] == l->p[from]) { from++; to--; }
+    size_t n = to - from; if (n >= cap) n = 0;
+    memcpy(out, l->p + from, n); out[n] = 0;
+}
+static int face_source(const char *s, size_t n, size_t *at, size_t *len) {
+    for (size_t i = 0; i + 4 < n; i++) {
+        if (strncasecmp(s + i, "url(", 4)) continue;
+        size_t a = i + 4; while (a < n && isspace((unsigned char)s[a])) a++;
+        char q = a < n && (s[a] == '"' || s[a] == '\'') ? s[a++] : 0;
+        size_t b = a; while (b < n && (q ? s[b] != q : s[b] != ')')) b++;
+        size_t e = b; while (e < n && s[e] != ',') e++;
+        int ok = b > a + 5 && !strncasecmp(s + a, "data:", 5);
+        for (size_t k = a; k + 4 <= b && !ok; k++) ok = !strncasecmp(s + k, ".ttf", 4) || !strncasecmp(s + k, ".otf", 4);
+        for (size_t k = b; k + 8 <= e && !ok; k++) ok = !strncasecmp(s + k, "truetype", 8) || !strncasecmp(s + k, "opentype", 8);
+        if (ok) { *at = a; *len = b - a; return 1; }
+        i = e;
+    }
+    return 0;
+}
+static void parse_font_face(cs_set *s, lex *l) {
+    tok t; do { if (!next_tok(l, &t)) return; } while (t.type == T_WS);
+    if (t.type != T_LBRACE) return;
+    uint32_t from = l->i; skip_block(l);
+    uint32_t end = l->i > from ? l->i - 1 : from;
+    char family[48] = "", weight[16] = ""; const char *src = 0; size_t srclen = 0;
+    for (uint32_t i = from; i < end;) {
+        while (i < end && (isspace((unsigned char)l->p[i]) || l->p[i] == ';')) i++;
+        uint32_t name = i; while (i < end && l->p[i] != ':' && l->p[i] != ';') i++;
+        uint32_t nend = i; if (i >= end || l->p[i] != ':') continue;
+        uint32_t val = ++i; char q = 0; int depth = 0;
+        for (; i < end; i++) { char c = l->p[i]; if (q) { if (c == q) q = 0; } else if (c == '"' || c == '\'') q = c; else if (c == '(') depth++; else if (c == ')') depth--; else if (c == ';' && depth <= 0) break; }
+        while (nend > name && isspace((unsigned char)l->p[nend - 1])) nend--;
+        size_t nl = nend - name;
+        if (nl == 11 && !strncasecmp(l->p + name, "font-family", 11)) face_value(l, val, i, family, sizeof family);
+        else if (nl == 11 && !strncasecmp(l->p + name, "font-weight", 11)) face_value(l, val, i, weight, sizeof weight);
+        else if (nl == 3 && !strncasecmp(l->p + name, "src", 3)) { size_t a, n; if (face_source(l->p + val, i - val, &a, &n)) { src = l->p + val + a; srclen = n; } }
+    }
+    int id = src ? font_web_family(family) : 0;
+    if (!id || !srclen || srclen > 65535 || s->nfaces >= 24) return;
+    cs_face *f = realloc(s->faces, (size_t)(s->nfaces + 1) * sizeof *f); if (!f) return; s->faces = f;
+    int w = !strcasecmp(weight, "bold") ? 700 : atoi(weight);
+    f[s->nfaces].family = (uint8_t)id; f[s->nfaces].weight = (uint16_t)(w > 0 && w <= 1000 ? w : 400);
+    f[s->nfaces].url = malloc(srclen + 1); if (f[s->nfaces].url) { memcpy(f[s->nfaces].url, src, srclen); f[s->nfaces].url[srclen] = 0; s->nfaces++; }
+}
 static void parse_keyframes(cs_set *s, lex *l) {
     tok t; char name[64] = ""; uint32_t len = 0;
     for (;;) { if (!next_tok(l, &t)) return; if (t.type == T_LBRACE) break; if (t.type == T_SEMI) return; if (t.type == T_IDENT || t.type == T_STR) len = tok_str(l, &t, name, sizeof name, t.type == T_STR); }
@@ -1240,6 +1315,7 @@ static int parse_rules(cs_set *s, lex *l, int origin, uint32_t media_mask, cs_im
                 }
                 seen_rule = 1; continue;
             }
+            if (!strcasecmp(nm, "font-face")) { parse_font_face(s, l); seen_rule = 1; continue; }
             if (!strcasecmp(nm, "keyframes") || !strcasecmp(nm, "-webkit-keyframes")) { parse_keyframes(s, l); seen_rule = 1; continue; }
             { tok x; int d = 0; while (next_tok(l, &x)) { if (x.type == T_SEMI && d == 0) break; if (x.type == T_LBRACE) { skip_block(l); break; } (void)d; } }
             continue;

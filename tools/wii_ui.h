@@ -3,12 +3,13 @@
 #include "../embed/page.h"
 #include "../paint/render.h"
 
-typedef struct { int opera_ua, js, images, stats, welcomed; } wui_settings;
+typedef struct { int ua, js, images, stats, welcomed, mirror; } wui_settings;
 typedef struct wui wui;
 enum { WUI_CLICK = 1, WUI_BACK, WUI_PAGE_UP, WUI_PAGE_DOWN, WUI_MENU, WUI_ADDRESS, WUI_KEYBOARD, WUI_STATS };
 
-#define WUI_UA_OPERA    "Opera/9.30 (Nintendo Wii; U; ; 3642; en)"
-#define WUI_UA_PARALLAX "Mozilla/5.0 (compatible; Parallax)"
+enum { WUI_UA_PARALLAX, WUI_UA_MOBILE, WUI_UA_3DS, WUI_UA_OPERA, WUI_UA_COUNT };
+const char *wui_ua_string(int ua);
+const char *wui_ua_name(int ua);
 
 wui  *wui_new(int w, int h, const wui_settings *s, void (*save)(const wui_settings *s), void (*yield)(void *ctx), void *ctx);
 void  wui_free(wui *u);

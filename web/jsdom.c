@@ -3,6 +3,7 @@
 #include "../js/es3_int.h"
 #include "../media/media.h"
 #include "../style/style.h"
+#include "../style/props.h"
 #include "../parse/tree.h"
 #include "../net/url.h"
 #include <stdio.h>
@@ -49,22 +50,33 @@ static const struct { const char *js, *attr; char kind; } reflect[] = {
 };
 #define NREFLECT ((int)(sizeof reflect / sizeof *reflect))
 
-jstr *jsx_s(jsctx *X, const char *s) { return js_str_utf8(X->J, s, (uint32_t)strlen(s)); }
+jstr *jsx_s(jsctx *X, const char *s) {
+    size_t n = strlen(s); const char *z = memchr(s, 0xC0, n);
+    if (!z || !memchr(z, 0x80, n - (size_t)(z - s))) return js_str_utf8(X->J, s, (uint32_t)n);
+    char *b = malloc(n + 1); if (!b) return 0; size_t o = 0;
+    for (size_t i = 0; i < n; i++) { if ((unsigned char)s[i] == 0xC0 && (unsigned char)s[i + 1] == 0x80) { b[o++] = 0; i++; } else b[o++] = s[i]; }
+    jstr *r = js_str_utf8(X->J, b, (uint32_t)o); free(b); return r;
+}
 char *jsx_tostr(jsctx *X, jv v, uint32_t *len) {
     jstr *s; if (js_to_string(X->J, v, &s)) return 0;
-    uint32_t n = js_str_to_utf8(s, 0, 0); char *b = malloc((size_t)n + 1); if (!b) return 0; js_str_to_utf8(s, b, n + 1); b[n] = 0; if (len) *len = n; return b;
+    uint32_t nul = 0; for (uint32_t i = 0; i < s->len; i++) nul += !s->s[i];
+    uint32_t n = js_str_to_utf8(s, 0, 0); char *b = malloc((size_t)n + nul + 1); if (!b) return 0; js_str_to_utf8(s, b, n + 1);
+    if (nul) { uint32_t w = n + nul; b[w] = 0; for (uint32_t r = n; r-- > 0;) { if (b[r]) b[--w] = b[r]; else { b[--w] = (char)0x80; b[--w] = (char)0xC0; } } n += nul; }
+    b[n] = 0; if (len) *len = n; return b;
 }
 static jv jvs(jsctx *X, const char *s) { jstr *r = jsx_s(X, s ? s : ""); return r ? jv_fromstr(r) : JV_UNDEF; }
 static jv jvn(double d) { return jv_num(d); }
-static int prop_code(jsctx *X, jstr *key) {
-    if (!X->hcap) return 0; uint32_t k = (uint32_t)(((uintptr_t)key >> 4) * 2654435761u) & (X->hcap - 1);
-    while (X->hash[k].key) { if (X->hash[k].key == key) return X->hash[k].code; k = (k + 1) & (X->hcap - 1); }
-    return 0;
+static uint32_t key_slot(const jsctx *X, const jstr *key) { uint32_t h = (uint32_t)(((uintptr_t)key >> 4) * 2654435761u); return (h ^ h >> 16) & (X->hcap - 1); }
+static uint32_t prop_entry(jsctx *X, jstr *key) {
+    if (!X->hcap) return UINT32_MAX; uint32_t k = key_slot(X, key);
+    while (X->hash[k].key) { if (X->hash[k].key == key) return k; k = (k + 1) & (X->hcap - 1); }
+    return UINT32_MAX;
 }
+static int prop_code(jsctx *X, jstr *key) { uint32_t e = prop_entry(X, key); return e == UINT32_MAX ? 0 : X->hash[e].code; }
 static void hash_add(jsctx *X, jstr *key, int code) {
-    uint32_t k = (uint32_t)(((uintptr_t)key >> 4) * 2654435761u) & (X->hcap - 1);
+    uint32_t k = key_slot(X, key);
     while (X->hash[k].key) { if (X->hash[k].key == key) return; k = (k + 1) & (X->hcap - 1); }
-    X->hash[k].key = key; X->hash[k].code = code;
+    X->hash[k].key = key; X->hash[k].code = code; X->hash[k].unrefl = 0;
 }
 static void init_props(jsctx *X) {
     X->hcap = 1024; X->hash = calloc(X->hcap, sizeof *X->hash);
@@ -72,33 +84,68 @@ static void init_props(jsctx *X) {
     for (int i = 1; i < JP_COUNT; i++) { X->atoms[i] = js_intern_cstr(X->J, jp_names[i]); hash_add(X, X->atoms[i], i); }
     for (int i = 0; i < NREFLECT; i++) { jstr *s = js_intern_cstr(X->J, reflect[i].js); X->atoms[JP_COUNT + i] = s; hash_add(X, s, 1000 + i); }
 }
-typedef struct { jstr *key; char tag[12]; } unrefl;
 void jsx_unreflect(jsctx *X, jstr *key, const char *tag) {
-    unrefl *u = vec_push(&X->unrefl, sizeof *u); if (u) { u->key = key; snprintf(u->tag, sizeof u->tag, "%s", tag); }
+    uint32_t e = prop_entry(X, key); if (e == UINT32_MAX) return;
+    jsx_unrefl *u = vec_push(&X->unrefl, sizeof *u); if (!u) return;
+    u->key = key; snprintf(u->tag, sizeof u->tag, "%s", tag);
+    u->atom = tag[0] ? atom_intern(&X->d->names, tag, (uint32_t)strlen(tag)) : 0;
+    u->next = X->hash[e].unrefl; X->hash[e].unrefl = X->unrefl.len;
+}
+static int global_reflect(int ri) {
+    static signed char known[NREFLECT];
+    if (ri < 0 || ri >= NREFLECT) return 1;
+    if (!known[ri]) {
+        static const char *const g[] = { "title", "lang", "dir", "accessKey", "tabIndex", "hidden", "className", "id" };
+        known[ri] = -1; for (size_t i = 0; i < sizeof g / sizeof *g; i++) if (!strcmp(reflect[ri].js, g[i])) known[ri] = 1;
+    }
+    return known[ri] > 0;
+}
+static int html_element_name(const char *nm) {
+    static const char *const known[] = { "a", "abbr", "acronym", "address", "applet", "area", "article", "aside", "audio", "b", "base", "basefont", "bdi", "bdo", "big", "blockquote", "body", "br", "button", "canvas", "caption", "center", "cite", "code", "col", "colgroup", "data", "datalist", "dd", "del", "details", "dfn", "dialog", "dir", "div", "dl", "dt", "em", "embed", "fieldset", "figcaption", "figure", "font", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "i", "iframe", "img", "input", "ins", "kbd", "label", "legend", "li", "link", "listing", "main", "map", "mark", "marquee", "menu", "meta", "meter", "nav", "nobr", "noembed", "noframes", "noscript", "object", "ol", "optgroup", "option", "output", "p", "param", "picture", "plaintext", "pre", "progress", "q", "rb", "rp", "rt", "rtc", "ruby", "s", "samp", "script", "search", "section", "select", "slot", "small", "source", "span", "strike", "strong", "style", "sub", "summary", "sup", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "time", "title", "tr", "track", "tt", "u", "ul", "var", "video", "wbr", "xmp" };
+    size_t lo = 0, hi = sizeof known / sizeof *known;
+    while (lo < hi) { size_t m = (lo + hi) / 2; int c = strcmp(nm, known[m]); if (!c) return 1; if (c < 0) hi = m; else lo = m + 1; }
+    return 0;
+}
+static int tag_specific(int c) {
+    switch (c) {
+    case JP_paused: case JP_ended: case JP_currentTime: case JP_duration: case JP_volume: case JP_muted: case JP_loop: case JP_videoWidth: case JP_videoHeight:
+    case JP_value: case JP_checked: case JP_selected: case JP_selectedIndex: case JP_options: case JP_length: case JP_form: case JP_elements: case JP_type:
+    case JP_content: case JP_charset: case JP_rows: case JP_cells: case JP_tBodies: case JP_tHead: case JP_tFoot: case JP_caption: case JP_rowIndex: case JP_cellIndex:
+    case JP_sectionRowIndex: case JP_defaultValue: case JP_defaultChecked: case JP_text: case JP_htmlFor: case JP_name: case JP_complete: case JP_naturalWidth:
+    case JP_naturalHeight: case JP_index: case JP_label: case JP_defaultSelected: case JP_contentDocument: case JP_contentWindow: return 1;
+    }
+    return 0;
 }
 static int prop_code_at(jsctx *X, jstr *key, dom_node_type k, uint32_t n) {
-    int c = prop_code(X, key); if (!c || k != DOM_ELEMENT) return c;
-    const unrefl *u = (const void *)X->unrefl.data;
-    for (uint32_t i = 0; i < X->unrefl.len; i++) if (u[i].key == key && (!u[i].tag[0] || !strcmp(u[i].tag, dom_node_name(X->d, n)))) return 0;
+    uint32_t e = prop_entry(X, key); if (e == UINT32_MAX) return 0;
+    int c = X->hash[e].code;
+    if (k == DOM_ELEMENT && (c >= 1000 ? !global_reflect(c - 1000) : tag_specific(c))) { const char *nm = dom_node_name(X->d, n); if (nm && (strchr(nm, '-') || (dom_element_ns(X->d, n) == 0 && !html_element_name(nm)))) return 0; }
+    if (!c || k != DOM_ELEMENT || !X->hash[e].unrefl) return c;
+    const jsx_unrefl *u = (const void *)X->unrefl.data; uint32_t at = dom_node_atom(X->d, n);
+    for (uint32_t i = X->hash[e].unrefl; i; i = u[i - 1].next) if (!u[i - 1].tag[0] || u[i - 1].atom == at) return 0;
     return c;
 }
 static char *keystr(jstr *k, char *buf, size_t cap) { uint32_t n = js_str_to_utf8(k, buf, (uint32_t)cap - 1); if (n >= cap) n = (uint32_t)cap - 1; buf[n] = 0; return buf; }
 
 static const jhost h_node, h_list, h_style;
 enum { IF_NODE, IF_ELEMENT, IF_HTMLELEMENT, IF_DOCUMENT, IF_HTMLDOCUMENT, IF_CHARACTERDATA, IF_TEXT, IF_COMMENT, IF_FRAGMENT, IF_SVGELEMENT, IF_FIRST_TAG };
-static const struct { const char *name; uint32_t tag; } tag_ifaces[] = {
-    { "HTMLAnchorElement", T_a }, { "HTMLImageElement", T_img }, { "HTMLInputElement", T_input }, { "HTMLFormElement", T_form }, { "HTMLSelectElement", T_select }, { "HTMLOptionElement", T_option },
-    { "HTMLTextAreaElement", T_textarea }, { "HTMLButtonElement", T_button }, { "HTMLTableElement", T_table }, { "HTMLTableRowElement", T_tr }, { "HTMLTableCellElement", T_td }, { "HTMLDivElement", T_div },
-    { "HTMLSpanElement", T_span }, { "HTMLParagraphElement", T_p }, { "HTMLBodyElement", T_body }, { "HTMLIFrameElement", T_iframe }, { "HTMLScriptElement", T_script }, { "HTMLObjectElement", T_object },
-    { "HTMLVideoElement", T_video }, { "HTMLDetailsElement", T_details }, { "HTMLAreaElement", T_area }, { "HTMLFieldSetElement", T_fieldset } };
-#define N_TAGIF (int)(sizeof tag_ifaces / sizeof *tag_ifaces)
+enum { TI_Unknown, TI_Media, TI_Anchor, TI_Area, TI_Audio, TI_Base, TI_Body, TI_BR, TI_Button, TI_Canvas, TI_Data, TI_DataList, TI_Details, TI_Dialog, TI_Directory, TI_Div, TI_DList, TI_Embed, TI_FieldSet, TI_Font, TI_Form, TI_Frame, TI_FrameSet, TI_Heading, TI_Head, TI_HR, TI_Html, TI_IFrame, TI_Image, TI_Input, TI_Label, TI_Legend, TI_LI, TI_Link, TI_Map, TI_Marquee, TI_Menu, TI_Meta, TI_Meter, TI_Mod, TI_Object, TI_OList, TI_OptGroup, TI_Option, TI_Output, TI_Paragraph, TI_Param, TI_Picture, TI_Pre, TI_Progress, TI_Quote, TI_Script, TI_Select, TI_Slot, TI_Source, TI_Span, TI_Style, TI_Table, TI_TableCaption, TI_TableCell, TI_TableCol, TI_TableRow, TI_TableSection, TI_Template, TI_TextArea, TI_Time, TI_Title, TI_Track, TI_UList, TI_Video, TI_COUNT };
+static const char *const tag_iface_names[TI_COUNT] = { "HTMLUnknownElement", "HTMLMediaElement", "HTMLAnchorElement", "HTMLAreaElement", "HTMLAudioElement", "HTMLBaseElement", "HTMLBodyElement", "HTMLBRElement", "HTMLButtonElement", "HTMLCanvasElement", "HTMLDataElement", "HTMLDataListElement", "HTMLDetailsElement", "HTMLDialogElement", "HTMLDirectoryElement", "HTMLDivElement", "HTMLDListElement", "HTMLEmbedElement", "HTMLFieldSetElement", "HTMLFontElement", "HTMLFormElement", "HTMLFrameElement", "HTMLFrameSetElement", "HTMLHeadingElement", "HTMLHeadElement", "HTMLHRElement", "HTMLHtmlElement", "HTMLIFrameElement", "HTMLImageElement", "HTMLInputElement", "HTMLLabelElement", "HTMLLegendElement", "HTMLLIElement", "HTMLLinkElement", "HTMLMapElement", "HTMLMarqueeElement", "HTMLMenuElement", "HTMLMetaElement", "HTMLMeterElement", "HTMLModElement", "HTMLObjectElement", "HTMLOListElement", "HTMLOptGroupElement", "HTMLOptionElement", "HTMLOutputElement", "HTMLParagraphElement", "HTMLParamElement", "HTMLPictureElement", "HTMLPreElement", "HTMLProgressElement", "HTMLQuoteElement", "HTMLScriptElement", "HTMLSelectElement", "HTMLSlotElement", "HTMLSourceElement", "HTMLSpanElement", "HTMLStyleElement", "HTMLTableElement", "HTMLTableCaptionElement", "HTMLTableCellElement", "HTMLTableColElement", "HTMLTableRowElement", "HTMLTableSectionElement", "HTMLTemplateElement", "HTMLTextAreaElement", "HTMLTimeElement", "HTMLTitleElement", "HTMLTrackElement", "HTMLUListElement", "HTMLVideoElement" };
+static const struct { const char *tag; uint8_t ti; } tag_iface_map[] = {
+    { "a", TI_Anchor }, { "area", TI_Area }, { "audio", TI_Audio }, { "base", TI_Base }, { "blockquote", TI_Quote }, { "body", TI_Body }, { "br", TI_BR }, { "button", TI_Button }, { "canvas", TI_Canvas }, { "caption", TI_TableCaption }, { "col", TI_TableCol }, { "colgroup", TI_TableCol }, { "data", TI_Data }, { "datalist", TI_DataList }, { "del", TI_Mod }, { "details", TI_Details }, { "dialog", TI_Dialog }, { "dir", TI_Directory }, { "div", TI_Div }, { "dl", TI_DList }, { "embed", TI_Embed }, { "fieldset", TI_FieldSet }, { "font", TI_Font }, { "form", TI_Form }, { "frame", TI_Frame }, { "frameset", TI_FrameSet }, { "h1", TI_Heading }, { "h2", TI_Heading }, { "h3", TI_Heading }, { "h4", TI_Heading }, { "h5", TI_Heading }, { "h6", TI_Heading }, { "head", TI_Head }, { "hr", TI_HR }, { "html", TI_Html }, { "iframe", TI_IFrame }, { "img", TI_Image }, { "input", TI_Input }, { "ins", TI_Mod }, { "label", TI_Label }, { "legend", TI_Legend }, { "li", TI_LI }, { "link", TI_Link }, { "listing", TI_Pre }, { "map", TI_Map }, { "marquee", TI_Marquee }, { "menu", TI_Menu }, { "meta", TI_Meta }, { "meter", TI_Meter }, { "object", TI_Object }, { "ol", TI_OList }, { "optgroup", TI_OptGroup }, { "option", TI_Option }, { "output", TI_Output }, { "p", TI_Paragraph }, { "param", TI_Param }, { "picture", TI_Picture }, { "pre", TI_Pre }, { "progress", TI_Progress }, { "q", TI_Quote }, { "script", TI_Script }, { "select", TI_Select }, { "slot", TI_Slot }, { "source", TI_Source }, { "span", TI_Span }, { "style", TI_Style }, { "table", TI_Table }, { "tbody", TI_TableSection }, { "td", TI_TableCell }, { "template", TI_Template }, { "textarea", TI_TextArea }, { "tfoot", TI_TableSection }, { "th", TI_TableCell }, { "thead", TI_TableSection }, { "time", TI_Time }, { "title", TI_Title }, { "tr", TI_TableRow }, { "track", TI_Track }, { "ul", TI_UList }, { "video", TI_Video }, { "xmp", TI_Pre } };
+static int tag_iface(const char *nm) {
+    if (!nm || strchr(nm, '-')) return -1;
+    size_t lo = 0, hi = sizeof tag_iface_map / sizeof *tag_iface_map;
+    while (lo < hi) { size_t m = (lo + hi) / 2; int c = strcmp(nm, tag_iface_map[m].tag); if (!c) return tag_iface_map[m].ti; if (c < 0) hi = m; else lo = m + 1; }
+    return html_element_name(nm) ? -1 : TI_Unknown;
+}
 static jobj *proto_for(jsctx *X, uint32_t node) {
     int k = dom_node_kind(X->d, node);
     if (k == DOM_TEXT && X->iface[IF_TEXT]) return X->iface[IF_TEXT];
     if (k == DOM_COMMENT && X->iface[IF_COMMENT]) return X->iface[IF_COMMENT];
     if (k == DOM_DOCUMENT_FRAGMENT && X->iface[IF_FRAGMENT]) return X->iface[IF_FRAGMENT];
     if (k == DOM_ELEMENT && dom_element_ns(X->d, node) == DOM_NS_SVG && X->iface[IF_SVGELEMENT]) return X->iface[IF_SVGELEMENT];
-    if (k == DOM_ELEMENT) { uint32_t t = dom_node_atom(X->d, node); if (t == T_th) t = T_td; for (int i = 0; i < N_TAGIF; i++) if (tag_ifaces[i].tag == t && X->iface[IF_FIRST_TAG + i]) return X->iface[IF_FIRST_TAG + i]; return X->iface[IF_HTMLELEMENT] ? X->iface[IF_HTMLELEMENT] : X->proto_node; }
+    if (k == DOM_ELEMENT) { int ti = tag_iface(dom_node_name(X->d, node)); if (ti >= 0 && X->iface[IF_FIRST_TAG + ti]) return X->iface[IF_FIRST_TAG + ti]; return X->iface[IF_HTMLELEMENT] ? X->iface[IF_HTMLELEMENT] : X->proto_node; }
     if (node == dom_document_node(X->d) && X->iface[IF_HTMLDOCUMENT]) return X->iface[IF_HTMLDOCUMENT];
     return X->proto_node;
 }
@@ -113,12 +160,13 @@ void jsx_init_interfaces(jsctx *X, jobj *global) {
     X->iface[IF_DOCUMENT] = js_obj_new(J, X->proto_node, C_OBJECT); X->iface[IF_HTMLDOCUMENT] = js_obj_new(J, X->iface[IF_DOCUMENT], C_OBJECT);
     X->iface[IF_CHARACTERDATA] = js_obj_new(J, X->proto_node, C_OBJECT); X->iface[IF_TEXT] = js_obj_new(J, X->iface[IF_CHARACTERDATA], C_OBJECT); X->iface[IF_COMMENT] = js_obj_new(J, X->iface[IF_CHARACTERDATA], C_OBJECT);
     X->iface[IF_FRAGMENT] = js_obj_new(J, X->proto_node, C_OBJECT); X->iface[IF_SVGELEMENT] = js_obj_new(J, X->iface[IF_ELEMENT], C_OBJECT);
-    for (int i = 0; i < N_TAGIF; i++) X->iface[IF_FIRST_TAG + i] = js_obj_new(J, X->iface[IF_HTMLELEMENT], C_OBJECT);
+    X->iface[IF_FIRST_TAG + TI_Media] = js_obj_new(J, X->iface[IF_HTMLELEMENT], C_OBJECT);
+    for (int i = 0; i < TI_COUNT; i++) if (i != TI_Media) X->iface[IF_FIRST_TAG + i] = js_obj_new(J, X->iface[i == TI_Audio || i == TI_Video ? IF_FIRST_TAG + TI_Media : IF_HTMLELEMENT], C_OBJECT);
     static const char *base[IF_FIRST_TAG] = { "Node", "Element", "HTMLElement", "Document", "HTMLDocument", "CharacterData", "Text", "Comment", "DocumentFragment", "SVGElement" };
     for (int i = 0; i < IF_FIRST_TAG; i++) { jobj *f = iface(X, global, base[i], X->iface[i]);
         if (f && i == IF_NODE) { static const char *c[] = { "ELEMENT_NODE", "ATTRIBUTE_NODE", "TEXT_NODE", "CDATA_SECTION_NODE", "ENTITY_REFERENCE_NODE", "ENTITY_NODE", "PROCESSING_INSTRUCTION_NODE", "COMMENT_NODE", "DOCUMENT_NODE", "DOCUMENT_TYPE_NODE", "DOCUMENT_FRAGMENT_NODE" };
             for (int k = 0; k < 11; k++) { js_define_cstr(J, f, c[k], jv_num(k + 1), PF_DONTENUM); js_define_cstr(J, X->proto_node, c[k], jv_num(k + 1), PF_DONTENUM); } } }
-    for (int i = 0; i < N_TAGIF; i++) iface(X, global, tag_ifaces[i].name, X->iface[IF_FIRST_TAG + i]);
+    for (int i = 0; i < TI_COUNT; i++) iface(X, global, tag_iface_names[i], X->iface[IF_FIRST_TAG + i]);
 }
 static void media_methods(jsctx *X, jobj *o, uint32_t node);
 static int is_canvas(jsctx *X, uint32_t n) { return dom_node_kind(X->d, n) == DOM_ELEMENT && !strcmp(dom_node_name(X->d, n), "canvas"); }
@@ -139,14 +187,18 @@ static jsctx *CTX(JS *J) { return (jsctx *)J->user; }
 static int is_el(jsctx *X, uint32_t n) { return dom_node_kind(X->d, n) == DOM_ELEMENT; }
 static uint32_t tag_of(jsctx *X, uint32_t n) { return is_el(X, n) ? dom_node_atom(X->d, n) : 0; }
 static const char *attr(jsctx *X, uint32_t n, const char *name) { return is_el(X, n) ? dom_get_attribute(X->d, n, name) : 0; }
-static int err_dom(JS *J, const char *name) {
+int jsx_err_dom(JS *J, const char *name);
+static int err_dom(JS *J, const char *name) { return jsx_err_dom(J, name); }
+int jsx_err_dom(JS *J, const char *name) {
     jv ctor, exc; if (!js_get(J, J->global, js_intern_cstr(J, "DOMException"), &ctor) && js_typeof_is_callable(ctor)) {
         jstr *s = js_str_utf8(J, name, (uint32_t)strlen(name)); if (s) { jv a[1] = { jv_fromstr(s) }; js_push(J, a[0]); if (!js_construct(J, ctor, 1, a, &exc)) { J->sp--; J->exc = exc; return 1; } J->sp--; } }
     return js_throw(J, -1, "%s", name);
 }
 static int xml_name_ok(const char *s) {
-    if (!*s) return 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) if (!(isalpha(*p) || *p == '_' || *p == ':' || *p >= 0x80 || (p != (const unsigned char *)s && (isdigit(*p) || *p == '.' || *p == '-')))) return 0;
+    const unsigned char *p = (const unsigned char *)s; if (!*p) return 0;
+    if (isalpha(*p)) { for (p++; *p; p++) if (strchr("\t\n\f\r />", *p)) return 0; return 1; }
+    if (*p != ':' && *p != '_' && *p < 0x80) return 0;
+    for (p++; *p; p++) if (!(isalnum(*p) || *p == '-' || *p == '.' || *p == ':' || *p == '_' || *p >= 0x80)) return 0;
     return 1;
 }
 
@@ -186,7 +238,7 @@ static int list_match(jsctx *X, jlist *l, uint32_t n) {
     }
     return 0;
 }
-static void list_collect(jsctx *X, jlist *l, vec *out) {
+static void list_collect_raw(jsctx *X, jlist *l, vec *out) {
     vec_init(out, MEM_JS);
     if (l->kind == LK_CHILDREN) { for (uint32_t c = dom_first_child(X->d, l->root); c; c = dom_next_sibling(X->d, c)) { uint32_t *p = vec_push(out, sizeof(uint32_t)); if (p) *p = c; } return; }
     if (l->kind == LK_ROWS) {
@@ -203,16 +255,29 @@ static void list_collect(jsctx *X, jlist *l, vec *out) {
     for (uint32_t n = next_in_doc(X, l->root, l->root); n; n = next_in_doc(X, n, l->root)) if (list_match(X, l, n)) { uint32_t *p = vec_push(out, sizeof(uint32_t)); if (p) *p = n; }
 }
 
+static const uint32_t *list_ref(jsctx *X, jlist *l, uint32_t *n) {
+    struct lcache *c = 0;
+    for (int i = 0; i < 4; i++) { struct lcache *e = &X->lc[i]; if (e->used && e->ver == X->d->lver && e->kind == l->kind && e->root == l->root && !strcmp(e->name, l->name)) { c = e; break; } }
+    if (!c) {
+        c = &X->lc[X->lc_next++ & 3]; if (c->used) vec_free(&c->v, sizeof(uint32_t));
+        list_collect_raw(X, l, &c->v); c->used = 1; c->kind = l->kind; c->root = l->root; c->ver = X->d->lver; snprintf(c->name, sizeof c->name, "%s", l->name);
+    }
+    *n = c->v.len; return (const uint32_t *)c->v.data;
+}
+static void list_collect(jsctx *X, jlist *l, vec *out) {
+    uint32_t n; const uint32_t *a = list_ref(X, l, &n); vec_init(out, MEM_JS);
+    for (uint32_t i = 0; i < n; i++) { uint32_t *p = vec_push(out, sizeof(uint32_t)); if (p) *p = a[i]; }
+}
 static void dirty(jsctx *X) { page_mark_dirty(X->pg); }
 void jsx_set_attr(jsctx *X, uint32_t n, const char *name, const char *val) {
     const char *old = dom_get_attribute(X->d, n, name); int same = old && !strcmp(old, val);
     dom_set_attribute(X->d, n, name, val);
     if (same) { jsx_ce_flush(X); return; }
-    if (!strcasecmp(name, "style")) page_mark_style(X->pg, n); else dirty(X);
+    if (!strcasecmp(name, "style")) page_mark_style(X->pg, n); else page_mark_attr(X->pg, n, name);
     jsx_ce_flush(X);
 }
 void jsx_remove_attr(jsctx *X, uint32_t n, const char *name) {
-    int had = dom_get_attribute(X->d, n, name) != 0; dom_remove_attribute(X->d, n, name); if (had) { dirty(X); jsx_ce_flush(X); }
+    int had = dom_get_attribute(X->d, n, name) != 0; dom_remove_attribute(X->d, n, name); if (had) { page_mark_attr(X->pg, n, name); jsx_ce_flush(X); }
 }
 static void set_data(jsctx *X, uint32_t n, const char *t) {
     const char *was = dom_node_text(X->d, n); int swap = was && *was && *t, same = was && !strcmp(was, t);
@@ -228,16 +293,18 @@ static uint32_t content_of(jsctx *X, uint32_t n) { return is_template(X, n) ? do
 static void inner_html(jsctx *X, uint32_t n, strbuf *o) { n = content_of(X, n); for (uint32_t c = dom_first_child(X->d, n); c; c = dom_next_sibling(X->d, c)) dom_serialize(X->d, c, o); }
 static void clear_children(jsctx *X, uint32_t n) { uint32_t c; while ((c = dom_first_child(X->d, n))) dom_remove(X->d, c); }
 static void set_inner_html(jsctx *X, uint32_t n, const char *html, uint32_t len) {
-    uint32_t to = content_of(X, n);
-    clear_children(X, to); uint32_t fr = html_parse_fragment_ns(X->d, dom_node_atom(X->d, n), dom_element_ns(X->d, n), html, len); if (!fr) return;
-    uint32_t c; while ((c = dom_first_child(X->d, fr))) { dom_remove(X->d, c); dom_append(X->d, to, c); } dirty(X);
+    uint32_t to = content_of(X, n); int plain = to == n && page_tree_plain(X->pg, n);
+    clear_children(X, to); uint32_t fr = html_parse_fragment_ns(X->d, dom_node_atom(X->d, n), dom_element_ns(X->d, n), html, len); if (!fr) { dirty(X); return; }
+    uint32_t c; while ((c = dom_first_child(X->d, fr))) { dom_remove(X->d, c); dom_append(X->d, to, c); }
+    if (plain) page_mark_tree(X->pg, n, n, 0); else dirty(X);
 }
 static void set_text_content(jsctx *X, uint32_t n, const char *t) {
     if (dom_node_kind(X->d, n) == DOM_TEXT || dom_node_kind(X->d, n) == DOM_COMMENT) { set_data(X, n, t); return; }
     uint32_t only = dom_first_child(X->d, n); const char *was = only && !dom_next_sibling(X->d, only) && dom_node_kind(X->d, only) == DOM_TEXT ? dom_node_text(X->d, only) : 0;
     int swap = was && *was && *t;
+    int plain = page_tree_plain(X->pg, n);
     clear_children(X, n); uint32_t nt = *t ? dom_create_text(X->d, t) : 0; if (nt) dom_append(X->d, n, nt);
-    if (swap) page_mark_text(X->pg, nt); else dirty(X);
+    if (swap) page_mark_text(X->pg, nt); else if (plain) page_mark_tree(X->pg, n, n, 0); else dirty(X);
 }
 static uint32_t clone_node(jsctx *X, uint32_t n, int deep) {
     uint32_t c = 0; dom_node_type k = (dom_node_type)dom_node_kind(X->d, n);
@@ -254,9 +321,11 @@ static int insert_node(jsctx *X, uint32_t parent, uint32_t child, uint32_t befor
     if (ck == DOM_DOCUMENT || is_ancestor(X, child, parent)) return err_dom(X->J, "HIERARCHY_REQUEST_ERR");
     if (before && dom_parent(X->d, before) != parent) return err_dom(X->J, "NOT_FOUND_ERR");
     if (child == before) return 0;
+    uint32_t oldp = ck == DOM_DOCUMENT_FRAGMENT ? 0 : dom_parent(X->d, child);
     if (ck == DOM_DOCUMENT_FRAGMENT) { uint32_t c; while ((c = dom_first_child(X->d, child))) { dom_remove(X->d, c); if (before) dom_insert_before(X->d, parent, c, before); else dom_append(X->d, parent, c); } }
     else { if (dom_parent(X->d, child)) dom_remove(X->d, child); if (before) dom_insert_before(X->d, parent, child, before); else dom_append(X->d, parent, child); }
-    dirty(X); if (X->newscripts.len) jsx_run_scripts(X); jsx_ce_flush(X); return 0;
+    if (ck == DOM_DOCUMENT_FRAGMENT || pk != DOM_ELEMENT) dirty(X); else page_mark_tree(X->pg, parent, child, oldp);
+    if (X->newscripts.len) jsx_run_scripts(X); jsx_ce_flush(X); return 0;
 }
 static int index_among(jsctx *X, uint32_t n, uint32_t tagA, uint32_t tagB) {
     int i = 0; for (uint32_t c = dom_first_child(X->d, dom_parent(X->d, n)); c; c = dom_next_sibling(X->d, c)) { uint32_t t = tag_of(X, c); if (t == tagA || (tagB && t == tagB)) { if (c == n) return i; i++; } } return -1;
@@ -432,9 +501,9 @@ static jv make_style(jsctx *X, uint32_t node, int computed) {
     jobj *o = js_obj_new(X->J, X->proto_style, C_HOST); if (!o) return JV_NULL; o->host = &h_style; o->hdata = (void *)(uintptr_t)(node | (computed ? 0x80000000u : 0)); return jv_fromobj(o);
 }
 static void argb_css(uint32_t c, char *b, size_t cap) { if (c == 0) snprintf(b, cap, "transparent"); else if ((c >> 24) < 255) snprintf(b, cap, "rgba(%u, %u, %u, %.3g)", c >> 16 & 255, c >> 8 & 255, c & 255, (double)((int)((c >> 24) * 100 / 255.0 + .5)) / 100); else snprintf(b, cap, "rgb(%u, %u, %u)", c >> 16 & 255, c >> 8 & 255, c & 255); }
-static void len_css(const clen *l, char *b, size_t cap) { if (l->t == LT_AUTO || l->t == LT_NONE) snprintf(b, cap, l->t == LT_NONE ? "none" : "auto"); else if (l->t == LT_PCT) snprintf(b, cap, "%g%%", l->v / 64.0); else snprintf(b, cap, "%gpx", l->v / 64.0); }
+static void len_css(const clen *l, char *b, size_t cap) { if (l->t == LT_AUTO || l->t == LT_NONE) snprintf(b, cap, l->t == LT_NONE ? "none" : "auto"); else if (l->t == LT_PCT) snprintf(b, cap, "%g%%", l->v / (64.0 * cs_zoom)); else snprintf(b, cap, "%gpx", l->v / (64.0 * cs_zoom)); }
 static int computed_value(jsctx *X, uint32_t node, const char *p, char *b, size_t cap) {
-    page_sync(X->pg); const cstyle *c = page_cstyle(X->pg, node); if (!c) return 0; double r[4] = { 0, 0, 0, 0 }; int has = page_node_rect(X->pg, node, r);
+    page_sync(X->pg); const cstyle *c = page_cstyle(X->pg, node); if (!c) return 0; double r[4] = { 0, 0, 0, 0 }; int has = page_node_rect_css(X->pg, node, r);
     static const char *const disp[] = { "none","block","inline","list-item","run-in","inline-block","table","inline-table","table-row-group","table-header-group","table-footer-group","table-row","table-column-group","table-column","table-cell","table-caption","flex","inline-flex","grid","inline-grid","flow-root","contents" };
     static const char *const posn[] = { "static","relative","absolute","fixed" }, *const fl[] = { "none","left","right" }, *const clr[] = { "none","left","right","both" }, *const vis[] = { "visible","hidden","collapse" }, *const ov[] = { "visible","hidden","scroll","auto" };
     static const char *const ws[] = { "normal","nowrap","pre","pre-wrap","pre-line" }, *const ta[] = { "left","right","center","justify","center" }, *const fst[] = { "normal","italic","oblique" }, *const tt[] = { "none","capitalize","uppercase","lowercase" };
@@ -446,20 +515,20 @@ static int computed_value(jsctx *X, uint32_t node, const char *p, char *b, size_
     else if (!strcmp(p, "white-space")) snprintf(b, cap, "%s", ws[c->white_space % 5]); else if (!strcmp(p, "text-align")) snprintf(b, cap, "%s", ta[c->text_align % 5]); else if (!strcmp(p, "font-style")) snprintf(b, cap, "%s", fst[c->font_style % 3]);
     else if (!strcmp(p, "text-transform")) snprintf(b, cap, "%s", tt[c->text_transform & 3]); else if (!strcmp(p, "cursor")) snprintf(b, cap, "%s", c->cursor < sizeof cur / sizeof *cur ? cur[c->cursor] : "auto"); else if (!strcmp(p, "font-family")) snprintf(b, cap, "%s", ffn[c->font_family % 5]);
     else if (!strcmp(p, "color")) argb_css(c->color, b, cap); else if (!strcmp(p, "background-color")) argb_css(c->bg_color, b, cap);
-    else if (!strcmp(p, "font-size")) snprintf(b, cap, "%gpx", c->font_size / 64.0); else if (!strcmp(p, "font-weight")) snprintf(b, cap, "%u", c->font_weight);
+    else if (!strcmp(p, "font-size")) snprintf(b, cap, "%gpx", c->font_size / (64.0 * cs_zoom)); else if (!strcmp(p, "font-weight")) snprintf(b, cap, "%u", c->font_weight);
     else if (!strcmp(p, "text-decoration-style")) { static const char *const k[] = { "solid","double","dotted","dashed","wavy" }; snprintf(b, cap, "%s", k[c->deco_style < 5 ? c->deco_style : 0]); }
     else if (!strcmp(p, "text-decoration-color")) argb_css(c->deco_color ? c->deco_color : c->color, b, cap);
-    else if (!strcmp(p, "outline-offset")) snprintf(b, cap, "%gpx", c->outline_offset / 64.0);
+    else if (!strcmp(p, "outline-offset")) snprintf(b, cap, "%gpx", c->outline_offset / (64.0 * cs_zoom));
     else if (!strcmp(p, "text-decoration") || !strcmp(p, "text-decoration-line")) snprintf(b, cap, "%s", c->text_decoration ? (c->text_decoration & TD_UNDERLINE ? "underline" : c->text_decoration & TD_LINE_THROUGH ? "line-through" : c->text_decoration & TD_OVERLINE ? "overline" : "blink") : "none");
     else if (!strcmp(p, "z-index")) { if (c->z_auto) snprintf(b, cap, "auto"); else snprintf(b, cap, "%d", c->z_index); }
-    else if (!strcmp(p, "line-height")) { if (c->line_height.t == LT_AUTO) snprintf(b, cap, "normal"); else if (c->line_height_num) snprintf(b, cap, "%gpx", (double)c->line_height.v / 4096.0 * c->font_size / 64.0); else len_css(&c->line_height, b, cap); }
+    else if (!strcmp(p, "line-height")) { if (c->line_height.t == LT_AUTO) snprintf(b, cap, "normal"); else if (c->line_height_num) snprintf(b, cap, "%gpx", (double)c->line_height.v / 4096.0 * c->font_size / (64.0 * cs_zoom)); else len_css(&c->line_height, b, cap); }
     else if (!strcmp(p, "width")) { if (has) snprintf(b, cap, "%gpx", r[2] - 0); else len_css(&c->width, b, cap); }
     else if (!strcmp(p, "height")) { if (has) snprintf(b, cap, "%gpx", r[3] - 0); else len_css(&c->height, b, cap); }
     else if (!strncmp(p, "margin-", 7)) { for (int i = 0; i < 4; i++) if (!strcmp(p + 7, side[i])) { len_css(&c->margin[i], b, cap); return 1; } return 0; }
     else if (!strncmp(p, "padding-", 8)) { for (int i = 0; i < 4; i++) if (!strcmp(p + 8, side[i])) { len_css(&c->padding[i], b, cap); return 1; } return 0; }
-    else if (!strncmp(p, "border-", 7)) { for (int i = 0; i < 4; i++) { size_t l = strlen(side[i]); if (!strncmp(p + 7, side[i], l)) { const char *r2 = p + 7 + l; if (!strcmp(r2, "-width")) snprintf(b, cap, "%gpx", c->border_w[i] / 64.0); else if (!strcmp(r2, "-style")) snprintf(b, cap, "%s", bst[c->border_style[i] % 10]); else if (!strcmp(r2, "-color")) argb_css(c->border_c[i], b, cap); else return 0; return 1; } } return 0; }
+    else if (!strncmp(p, "border-", 7)) { for (int i = 0; i < 4; i++) { size_t l = strlen(side[i]); if (!strncmp(p + 7, side[i], l)) { const char *r2 = p + 7 + l; if (!strcmp(r2, "-width")) snprintf(b, cap, "%gpx", c->border_w[i] / (64.0 * cs_zoom)); else if (!strcmp(r2, "-style")) snprintf(b, cap, "%s", bst[c->border_style[i] % 10]); else if (!strcmp(r2, "-color")) argb_css(c->border_c[i], b, cap); else return 0; return 1; } } return 0; }
     else if (!strcmp(p, "top") || !strcmp(p, "right") || !strcmp(p, "bottom") || !strcmp(p, "left")) { for (int i = 0; i < 4; i++) if (!strcmp(p, side[i])) len_css(&c->off[i], b, cap); }
-    else if (!strcmp(p, "letter-spacing")) snprintf(b, cap, "%gpx", c->letter_spacing / 64.0); else if (!strcmp(p, "word-spacing")) snprintf(b, cap, "%gpx", c->word_spacing / 64.0);
+    else if (!strcmp(p, "letter-spacing")) snprintf(b, cap, "%gpx", c->letter_spacing / (64.0 * cs_zoom)); else if (!strcmp(p, "word-spacing")) snprintf(b, cap, "%gpx", c->word_spacing / (64.0 * cs_zoom));
     else if (!strcmp(p, "opacity")) {
         uint32_t up = dom_composed_parent(X->d, node); const cstyle *pc = up && dom_node_kind(X->d, up) == DOM_ELEMENT ? page_cstyle(X->pg, up) : 0;
         double o = c->transparent && !(pc && pc->transparent) ? 0 : (255 - c->fade) / 255.0; snprintf(b, cap, "%.2g", o); } else if (!strcmp(p, "list-style-type")) snprintf(b, cap, "%s", c->list_type == LS_DISC ? "disc" : c->list_type == LS_CIRCLE ? "circle" : c->list_type == LS_SQUARE ? "square" : c->list_type == LS_DECIMAL ? "decimal" : "none");
@@ -472,10 +541,10 @@ static jv node_url(jsctx *X, const char *v) {
 }
 static int is_viewport_el(jsctx *X, uint32_t n) { return n == (X->d->quirks == 2 ? body_el(X) : doc_el(X)); }
 static double viewport_scroll_size(jsctx *X, int ax) {
-    page_sync(X->pg); int vw, vh; page_viewport(X->pg, &vw, &vh); int d = ax ? page_doc_height(X->pg) : page_doc_width(X->pg), v = ax ? vh : vw; return d > v ? d : v;
+    page_sync(X->pg); int vw, vh; page_viewport(X->pg, &vw, &vh); int d = ax ? page_doc_height_css(X->pg) : page_doc_width_css(X->pg), v = ax ? vh : vw; return d > v ? d : v;
 }
 static jv el_rect_prop(jsctx *X, uint32_t n, int which) {
-    page_sync(X->pg); double r[4]; if (!page_node_rect(X->pg, n, r)) return jvn(0);
+    page_sync(X->pg); double r[4]; if (!page_node_rect_css(X->pg, n, r)) return jvn(0);
     switch (which) { case 0: return jvn(floor(r[2] + 0.5)); case 1: return jvn(floor(r[3] + 0.5)); case 2: return jvn(floor(r[0] + 0.5)); default: return jvn(floor(r[1] + 0.5)); }
 }
 static uint32_t offset_parent(jsctx *X, uint32_t n) {
@@ -490,8 +559,8 @@ static uint32_t offset_parent(jsctx *X, uint32_t n) {
     return 0;
 }
 static jv el_offset(jsctx *X, uint32_t n, int ax) {
-    uint32_t p = offset_parent(X, n); double r[4], q[4]; if (!page_node_rect(X->pg, n, r)) return jvn(0);
-    double v = r[ax]; if (p && p != body_el(X) && page_node_rect(X->pg, p, q)) v -= q[ax];
+    uint32_t p = offset_parent(X, n); double r[4], q[4]; if (!page_node_rect_css(X->pg, n, r)) return jvn(0);
+    double v = r[ax]; if (p && p != body_el(X) && page_node_rect_css(X->pg, p, q)) v -= q[ax];
     return jvn(floor(v + 0.5));
 }
 static jv doc_collection(jsctx *X, int kind, const char *nm) { return make_list(X, kind, dom_document_node(X->d), nm); }
@@ -518,6 +587,7 @@ static int form_named(jsctx *X, uint32_t form, jstr *key, jv *out) {
 }
 static const char *doc_color_attr(jstr *key) {
     static const char *const m[][2] = { { "bgColor", "bgcolor" }, { "fgColor", "text" }, { "linkColor", "link" }, { "vlinkColor", "vlink" }, { "alinkColor", "alink" } };
+    if (key->len < 7 || key->len > 10 || key->s[key->len - 1] != 'r') return 0;
     char kb[16]; keystr(key, kb, sizeof kb); for (int i = 0; i < 5; i++) if (!strcmp(kb, m[i][0])) return m[i][1]; return 0;
 }
 static int scripted_value(jsctx *X, uint32_t n) {
@@ -532,15 +602,20 @@ static int is_handler_name(const char *kb) {
     char w[40]; if (snprintf(w, sizeof w, " %s ", kb + 2) >= (int)sizeof w) return 0;
     return strstr(on_names, w) != 0;
 }
+static int shadowed(jobj *o, jstr *key) {
+    if (o->np && js_find_own(o, key)) return 1;
+    for (jobj *p = o->proto; p && !(p->oflags & OF_BUILTIN); p = p->proto) if (p->np && js_find_own(p, key)) return 1;
+    return 0;
+}
 static int node_get(JS *J, jobj *o, jstr *key, jv *out) {
     jsctx *X = CTX(J); uint32_t n = NODE(o); dom_document *d = X->d; dom_node_type k = (dom_node_type)dom_node_kind(d, n); uint32_t t = tag_of(X, n); int c = prop_code_at(X, key, k, n); char kb[64];
+    if (X->builtins_marked && (c || (key->len > 2 && key->s[0] == 'o' && key->s[1] == 'n')) && shadowed(o, key)) return 0;
     if ((c == JP_localName || (k == DOM_DOCUMENT && n != dom_document_node(d))) && js_find_own(o, key)) return 0;
     if (k == DOM_DOCUMENT) { const char *ca = doc_color_attr(key); if (ca) { uint32_t b = body_el(X); const char *v = b ? dom_get_attribute(d, b, ca) : 0; *out = jvs(X, v ? v : ""); return 1; } }
     if (t == T_form && form_named(X, n, key, out)) return 1;
     if (c == JP_value && t == T_input && scripted_value(X, n)) return 0;
     if (!c) {
-        keystr(key, kb, sizeof kb);
-        if (is_handler_name(kb)) { *out = jsx_node_event_get(X, n, kb + 2); return 1; }
+        if (key->len > 2 && key->s[0] == 'o' && key->s[1] == 'n' && is_handler_name(keystr(key, kb, sizeof kb))) { *out = jsx_node_event_get(X, n, kb + 2); return 1; }
         if (k == DOM_DOCUMENT) { if (doc_named(X, key, out)) return 1; }
         return 0;
     }
@@ -554,7 +629,7 @@ static int node_get(JS *J, jobj *o, jstr *key, jv *out) {
     if (c >= 1000) {
         if (k != DOM_ELEMENT) return 0; int ri = c - 1000; const char *v = dom_get_attribute(d, n, reflect[ri].attr);
         if ((c - 1000) < NREFLECT && (!strcmp(reflect[ri].js, "width") || !strcmp(reflect[ri].js, "height")) && (t == T_img || t == T_object || t == T_embed || t == T_applet || t == T_iframe)) { int ax = !strcmp(reflect[ri].js, "width") ? 0 : 1; jv r = el_rect_prop(X, n, ax);
-            double rc[4]; if (t == T_img && !page_node_rect(X->pg, n, rc)) { const char *av = attr(X, n, reflect[ri].attr), *sr = attr(X, n, "src"); int w = 0, h = 0; const cstyle *cs = page_cstyle(X->pg, n); const clen *l = cs ? (ax ? &cs->height : &cs->width) : 0; char cb[32] = "auto"; if (l) len_css(l, cb, sizeof cb);
+            double rc[4]; if (t == T_img && !page_node_rect_css(X->pg, n, rc)) { const char *av = attr(X, n, reflect[ri].attr), *sr = attr(X, n, "src"); int w = 0, h = 0; const cstyle *cs = page_cstyle(X->pg, n); const clen *l = cs ? (ax ? &cs->height : &cs->width) : 0; char cb[32] = "auto"; if (l) len_css(l, cb, sizeof cb);
                 if (strstr(cb, "px")) r = jvn(atoi(cb)); else if (av) r = jvn(atoi(av)); else if (sr && page_image_size(X->pg, sr, &w, &h)) r = jvn(ax ? h : w); }
             *out = r; return 1; }
         if ((!strcmp(reflect[ri].js, "width") || !strcmp(reflect[ri].js, "height")) && is_canvas(X, n)) { *out = jvn(v && *v && atoi(v) >= 0 ? atoi(v) : reflect[ri].js[0] == 'w' ? 300 : 150); return 1; }
@@ -573,7 +648,7 @@ static int node_get(JS *J, jobj *o, jstr *key, jv *out) {
         char u[128]; size_t i = 0; int up = k == DOM_ELEMENT && !dom_element_ns(d, n); for (; nm && nm[i] && i < 127; i++) u[i] = up ? (char)toupper((unsigned char)nm[i]) : nm[i]; u[i] = 0; *out = jvs(X, u); return 1; }
     case JP_localName: *out = k == DOM_ELEMENT ? jvs(X, dom_node_name(d, n)) : JV_NULL; return 1;
     case JP_namespaceURI: { prop *own = js_find_own(o, js_intern_cstr(J, "__ns")); if (own) { *out = own->val; return 1; } uint32_t ns = k == DOM_ELEMENT ? dom_element_ns(d, n) : 0;
-        *out = k != DOM_ELEMENT ? JV_NULL : jvs(X, ns == DOM_NS_SVG ? "http://www.w3.org/2000/svg" : ns == DOM_NS_MATHML ? "http://www.w3.org/1998/Math/MathML" : "http://www.w3.org/1999/xhtml"); return 1; }
+        *out = k != DOM_ELEMENT || ns == DOM_NS_XML ? JV_NULL : jvs(X, ns == DOM_NS_SVG ? "http://www.w3.org/2000/svg" : ns == DOM_NS_MATHML ? "http://www.w3.org/1998/Math/MathML" : "http://www.w3.org/1999/xhtml"); return 1; }
     case JP_classList: if (k != DOM_ELEMENT) return 0; *out = jsx_classlist(X, n); return 1;
     case JP_dataset: if (k != DOM_ELEMENT) return 0; *out = jsx_dataset(X, n); return 1;
     case JP_firstElementChild: case JP_lastElementChild: { uint32_t x = c == JP_firstElementChild ? dom_first_child(d, n) : dom_last_child(d, n); while (x && !is_el(X, x)) x = c == JP_firstElementChild ? dom_next_sibling(d, x) : dom_prev_sibling(d, x); *out = x ? W(X, x) : JV_NULL; return 1; }
@@ -613,7 +688,7 @@ static int node_get(JS *J, jobj *o, jstr *key, jv *out) {
     case JP_scrollHeight: { if (is_viewport_el(X, n)) { *out = jvn(viewport_scroll_size(X, 1)); return 1; } int v; if (page_el_scroll(X->pg, n, 0, 0, 0, &v)) *out = jvn(v); else *out = el_rect_prop(X, n, 1); return 1; }
     case JP_offsetLeft: *out = el_offset(X, n, 0); return 1; case JP_offsetTop: *out = el_offset(X, n, 1); return 1;
     case JP_clientLeft: case JP_clientTop: *out = jvn(0); return 1;
-    case JP_scrollTop: case JP_scrollLeft: { if (is_viewport_el(X, n)) { *out = jvn(c == JP_scrollTop ? X->scroll_y : X->scroll_x); return 1; } int x = 0, y = 0; page_el_scroll(X->pg, n, &x, &y, 0, 0); *out = jvn(c == JP_scrollTop ? y : x); return 1; }
+    case JP_scrollTop: case JP_scrollLeft: { if (is_viewport_el(X, n)) { *out = jvn((c == JP_scrollTop ? X->scroll_y : X->scroll_x) / cs_zoom); return 1; } int x = 0, y = 0; page_el_scroll(X->pg, n, &x, &y, 0, 0); *out = jvn(c == JP_scrollTop ? y : x); return 1; }
     case JP_offsetParent: { uint32_t op = k == DOM_ELEMENT ? offset_parent(X, n) : 0; *out = op ? W(X, op) : JV_NULL; return 1; }
     case JP_value: { if (k != DOM_ELEMENT) return 0; strbuf b; strbuf_init(&b, MEM_JS); control_value(X, n, &b); *out = jvs(X, strbuf_cstr(&b)); strbuf_free(&b); return 1; }
     case JP_defaultValue: { const char *v = content_attr(X, n, "value"); *out = jvs(X, v ? v : ""); return 1; }
@@ -662,7 +737,7 @@ static int node_get(JS *J, jobj *o, jstr *key, jv *out) {
         case JP_doctype: { for (uint32_t q = dom_first_child(d, n); q; q = dom_next_sibling(d, q)) if (dom_node_kind(d, q) == DOM_DOCUMENT_TYPE) { *out = W(X, q); return 1; } *out = JV_NULL; return 1; }
         case JP_implementation: return 0;
         case JP_lastModified: *out = jvs(X, "01/01/1970 00:00:00"); return 1;
-        case JP_characterSet: case JP_charset: *out = jvs(X, "UTF-8"); return 1;
+        case JP_characterSet: case JP_charset: *out = jvs(X, page_charset(X->pg)); return 1;
         case JP_activeElement: { uint32_t f = X->focus ? X->focus : body_el(X); *out = f ? W(X, f) : JV_NULL; return 1; }
         case JP_designMode: *out = jvs(X, "off"); return 1;
         }
@@ -676,10 +751,10 @@ static int node_put(JS *J, jobj *o, jstr *key, jv v);
 static int node_put_(JS *J, jobj *o, jstr *key, jv v) {
     if (NODE(o) != dom_document_node(CTX(J)->d) && dom_node_kind(CTX(J)->d, NODE(o)) == DOM_DOCUMENT && js_find_own(o, key)) return 0;
     jsctx *X = CTX(J); uint32_t n = NODE(o); dom_document *d = X->d; dom_node_type k = (dom_node_type)dom_node_kind(d, n); uint32_t t = tag_of(X, n); int c = prop_code_at(X, key, k, n); char kb[64]; char *s; uint32_t sl;
+    if (X->builtins_marked && (c || (key->len > 2 && key->s[0] == 'o' && key->s[1] == 'n')) && shadowed(o, key)) return 0;
     if (k == DOM_DOCUMENT) { const char *ca = doc_color_attr(key); if (ca) { uint32_t b = body_el(X); if (!str_arg(X, v, &s, &sl)) return -1; if (b) { dom_set_attribute(d, b, ca, s); dirty(X); } free(s); return 1; } }
     if (!c) {
-        keystr(key, kb, sizeof kb);
-        if (is_handler_name(kb)) { jsx_node_event_put(X, n, kb + 2, v); return 1; }
+        if (key->len > 2 && key->s[0] == 'o' && key->s[1] == 'n' && is_handler_name(keystr(key, kb, sizeof kb))) { jsx_node_event_put(X, n, kb + 2, v); return 1; }
         return 0;
     }
     if (c == JP_value && t == T_input && scripted_value(X, n)) return 0;
@@ -690,12 +765,12 @@ static int node_put_(JS *J, jobj *o, jstr *key, jv v) {
         return 1;
     }
     switch (c) {
-    case JP_id: case JP_className: case JP_htmlFor: case JP_name: case JP_title: case JP_dir: case JP_lang: case JP_charset: case JP_type: case JP_label: {
-        if (k != DOM_ELEMENT) break; const char *an = c == JP_className ? "class" : c == JP_htmlFor ? "for" : jp_names[c]; if (!str_arg(X, v, &s, &sl)) return -1; jsx_set_attr(X, n, an, s); free(s); return 1; }
+    case JP_id: case JP_className: case JP_classList: case JP_htmlFor: case JP_name: case JP_title: case JP_dir: case JP_lang: case JP_charset: case JP_type: case JP_label: {
+        if (k != DOM_ELEMENT) break; const char *an = c == JP_className || c == JP_classList ? "class" : c == JP_htmlFor ? "for" : jp_names[c]; if (!str_arg(X, v, &s, &sl)) return -1; jsx_set_attr(X, n, an, s); free(s); return 1; }
     case JP_innerHTML: if (k != DOM_ELEMENT && !(k == DOM_DOCUMENT_FRAGMENT && dom_shadow_host(X->d, n))) return 0; if (!str_arg(X, v, &s, &sl)) return -1; set_inner_html(X, n, s, sl); free(s); return 1;
     case JP_outerHTML: { if (k != DOM_ELEMENT) return 0; uint32_t p = dom_parent(d, n); if (!p) return 1; if (!str_arg(X, v, &s, &sl)) return -1; uint32_t fr = html_parse_fragment_utf8(d, tag_of(X, p), s, sl); free(s); if (fr) { uint32_t ch; while ((ch = dom_first_child(d, fr))) { dom_remove(d, ch); dom_insert_before(d, p, ch, n); } } dom_remove(d, n); dirty(X); return 1; }
     case JP_innerText: case JP_textContent: case JP_text: case JP_outerText: if (c == JP_text && t != T_option && t != T_a && t != T_title && t != T_script) return 0; if (k == DOM_ELEMENT || k == DOM_TEXT || k == DOM_COMMENT) { if (!str_arg(X, v, &s, &sl)) return -1; set_text_content(X, n, s); free(s); return 1; } return 0;
-    case JP_nodeValue: case JP_data: if (k == DOM_TEXT || k == DOM_COMMENT) { if (!str_arg(X, v, &s, &sl)) return -1; set_data(X, n, s); free(s); } return 1;
+    case JP_nodeValue: case JP_data: if (k == DOM_TEXT || k == DOM_COMMENT) { if (!str_arg(X, v, &s, &sl)) return -1; set_data(X, n, s); free(s); return 1; } if (c == JP_data && k == DOM_ELEMENT && t == T_object) { if (!str_arg(X, v, &s, &sl)) return -1; dom_set_attribute(d, n, "data", s); free(s); dirty(X); return 1; } return c == JP_data ? 0 : 1;
     case JP_currentTime: case JP_volume: case JP_muted: case JP_loop: { page_media m; if (k != DOM_ELEMENT || !page_media_info(X->pg, n, &m)) return 0; double dv = 0;
         if (c == JP_muted || c == JP_loop) dv = js_to_boolean(v); else if (js_to_number(J, v, &dv)) return -1;
         page_media_control(X->pg, n, c == JP_currentTime ? PAGE_MEDIA_SEEK : c == JP_volume ? PAGE_MEDIA_VOLUME : c == JP_muted ? PAGE_MEDIA_MUTED : PAGE_MEDIA_LOOP, dv); return 1; }
@@ -706,7 +781,7 @@ static int node_put_(JS *J, jobj *o, jstr *key, jv v) {
     case JP_length: if (t == T_select) { double dv; if (js_to_number(J, v, &dv)) return -1; vec ov; select_options(X, n, &ov); uint32_t *a = (void *)ov.data; for (uint32_t i = (uint32_t)(dv < 0 ? 0 : dv); i < ov.len; i++) dom_remove(d, a[i]); vec_free(&ov, sizeof(uint32_t)); dirty(X); return 1; } return 0;
     case JP_style: { if (k != DOM_ELEMENT) return 0; if (!str_arg(X, v, &s, &sl)) return -1; jsx_set_attr(X, n, "style", s); free(s); return 1; }
     case JP_scrollTop: case JP_scrollLeft: { double dv; if (js_to_number(J, v, &dv)) return -1; if (!(dv >= -1e7 && dv <= 1e7)) return 1;
-        if (is_viewport_el(X, n)) { page_set_scroll(X->pg, c == JP_scrollLeft ? (int)dv : X->scroll_x, c == JP_scrollTop ? (int)dv : X->scroll_y); return 1; }
+        if (is_viewport_el(X, n)) { page_set_scroll(X->pg, c == JP_scrollLeft ? (int)(dv * cs_zoom) : X->scroll_x, c == JP_scrollTop ? (int)(dv * cs_zoom) : X->scroll_y); return 1; }
         int x = 0, y = 0; if (page_el_scroll(X->pg, n, &x, &y, 0, 0)) page_el_scroll_to(X->pg, n, c == JP_scrollLeft ? (int)dv : x, c == JP_scrollTop ? (int)dv : y); return 1; }
     case JP_title + 1000: break;
     default: break;
@@ -729,7 +804,7 @@ static uint32_t self_node(jsctx *X, jv self) { return jsx_node_of(X, self); }
 int jsx_insert_node(jsctx *X, uint32_t parent, uint32_t child, uint32_t before) { return insert_node(X, parent, child, before); }
 M(m_appendChild) { BEGIN; SELFN; uint32_t c = jsx_node_of(X, ARG(0)); if (!c) return js_throw(J, 2, "Argument is not a Node"); if (insert_node(X, n, c, 0)) return 1; *ret = ARG(0); return 0; }
 M(m_insertBefore) { BEGIN; SELFN; uint32_t c = jsx_node_of(X, ARG(0)); if (!c) return js_throw(J, 2, "Argument is not a Node"); uint32_t b = JV_TAGOF(ARG(1)) == JT_NULL || JV_TAGOF(ARG(1)) == JT_UNDEF ? 0 : jsx_node_of(X, ARG(1)); if (insert_node(X, n, c, b)) return 1; *ret = ARG(0); return 0; }
-M(m_removeChild) { BEGIN; SELFN; uint32_t c = jsx_node_of(X, ARG(0)); if (!c || dom_parent(X->d, c) != n) return err_dom(J, "NOT_FOUND_ERR"); dom_remove(X->d, c); dirty(X); *ret = ARG(0); jsx_ce_flush(X); return 0; }
+M(m_removeChild) { BEGIN; SELFN; uint32_t c = jsx_node_of(X, ARG(0)); if (!c || dom_parent(X->d, c) != n) return err_dom(J, "NOT_FOUND_ERR"); dom_remove(X->d, c); if (dom_node_kind(X->d, n) == DOM_ELEMENT) page_mark_tree(X->pg, n, 0, 0); else dirty(X); *ret = ARG(0); jsx_ce_flush(X); return 0; }
 M(m_replaceChild) { BEGIN; SELFN; uint32_t nc = jsx_node_of(X, ARG(0)), oc = jsx_node_of(X, ARG(1)); if (!nc || !oc || dom_parent(X->d, oc) != n) return err_dom(J, "NOT_FOUND_ERR"); if (nc == oc) { *ret = ARG(1); return 0; } if (insert_node(X, n, nc, oc)) return 1; dom_remove(X->d, oc); dirty(X); *ret = ARG(1); jsx_ce_flush(X); return 0; }
 M(m_cloneNode) { BEGIN; SELFN; uint32_t c = clone_node(X, n, js_to_boolean(ARG(0))); *ret = c ? W(X, c) : JV_NULL; return 0; }
 M(m_hasChildNodes) { BEGIN; SELFN; *ret = jv_bool(dom_first_child(X->d, n) != 0); return 0; }
@@ -809,19 +884,19 @@ M(m_selAdd) { BEGIN; SELFN; uint32_t o = jsx_node_of(X, ARG(0)); uint32_t ref = 
 M(m_selRemove) { BEGIN; SELFN; if (!argc) { if (dom_parent(X->d, n)) { dom_remove(X->d, n); dirty(X); jsx_ce_flush(X); } return 0; } double idx; if (js_to_number(J, ARG(0), &idx)) return 1; if (tag_of(X, n) != T_select) { uint32_t p = dom_parent(X->d, n); if (p) { dom_remove(X->d, n); dirty(X); } return 0; } vec v; select_options(X, n, &v); uint32_t *a = (void *)v.data; if (idx >= 0 && idx < v.len) { dom_remove(X->d, a[(uint32_t)idx]); dirty(X); } vec_free(&v, sizeof(uint32_t)); return 0; }
 static void to_viewport(jsctx *X, uint32_t n, double r[4]) {
     for (uint32_t a = n; a && dom_node_kind(X->d, a) == DOM_ELEMENT; a = dom_composed_parent(X->d, a)) { const cstyle *c = page_cstyle(X->pg, a); if (c && c->position == POS_FIXED) return; }
-    r[0] -= X->scroll_x; r[1] -= X->scroll_y;
+    r[0] -= X->scroll_x / cs_zoom; r[1] -= X->scroll_y / cs_zoom;
 }
-M(m_getBoundingClientRect) { BEGIN; SELFN; page_sync(X->pg); double r[4] = { 0, 0, 0, 0 }; if (page_node_rect(X->pg, n, r)) to_viewport(X, n, r); jobj *o = js_obj_new(J, J->objproto, C_OBJECT);
-    js_define_cstr(J, o, "left", jvn(r[0]), 0); js_define_cstr(J, o, "top", jvn(r[1]), 0); js_define_cstr(J, o, "right", jvn(r[0] + r[2]), 0); js_define_cstr(J, o, "bottom", jvn(r[1] + r[3]), 0); js_define_cstr(J, o, "width", jvn(r[2]), 0); js_define_cstr(J, o, "height", jvn(r[3]), 0); *ret = jv_fromobj(o); return 0; }
-M(m_scrollIntoView) { BEGIN; SELFN; page_sync(X->pg); double r[4]; if (!page_node_rect(X->pg, n, r)) return 0;
+M(m_getBoundingClientRect) { BEGIN; SELFN; page_sync(X->pg); double r[4] = { 0, 0, 0, 0 }; if (page_node_rect_css(X->pg, n, r)) to_viewport(X, n, r); jobj *o = js_obj_new(J, J->objproto, C_OBJECT);
+    js_define_cstr(J, o, "x", jvn(r[0]), 0); js_define_cstr(J, o, "y", jvn(r[1]), 0); js_define_cstr(J, o, "left", jvn(r[0]), 0); js_define_cstr(J, o, "top", jvn(r[1]), 0); js_define_cstr(J, o, "right", jvn(r[0] + r[2]), 0); js_define_cstr(J, o, "bottom", jvn(r[1] + r[3]), 0); js_define_cstr(J, o, "width", jvn(r[2]), 0); js_define_cstr(J, o, "height", jvn(r[3]), 0); *ret = jv_fromobj(o); return 0; }
+M(m_scrollIntoView) { BEGIN; SELFN; page_sync(X->pg); double r[4]; if (!page_node_rect_css(X->pg, n, r)) return 0;
     int at = 0;
     if (argc > 0 && JV_TAGOF(argv[0]) == JT_BOOL) at = js_to_boolean(argv[0]) ? 0 : 2;
     else if (argc > 0 && jv_isobj(argv[0])) { jv b; char *s; uint32_t l; if (js_get(J, jv_obj(argv[0]), js_intern_cstr(J, "block"), &b)) return 1;
         if (jv_isstr(b)) { if (!str_arg(X, b, &s, &l)) return 1; at = !strcmp(s, "center") ? 1 : !strcmp(s, "end") ? 2 : !strcmp(s, "nearest") ? 3 : 0; free(s); } }
-    int vw, vh; page_viewport(X->pg, &vw, &vh); double y = r[1], top = X->scroll_y;
+    int vw, vh; page_viewport(X->pg, &vw, &vh); double y = r[1], top = X->scroll_y / cs_zoom;
     if (at == 1) y = r[1] - (vh - r[3]) / 2; else if (at == 2) y = r[1] + r[3] - vh;
     else if (at == 3) y = r[1] < top ? r[1] : r[1] + r[3] > top + vh ? r[1] + r[3] - vh : top;
-    page_set_scroll(X->pg, X->scroll_x, y > 0 ? (int)y : 0); return 0; }
+    page_set_scroll(X->pg, X->scroll_x, y > 0 ? (int)(y * cs_zoom) : 0); return 0; }
 M(m_toString_node) { BEGIN; SELFN; const char *nm = dom_node_kind(X->d, n) == DOM_ELEMENT ? dom_node_name(X->d, n) : "Node"; char b[96]; snprintf(b, sizeof b, "[object HTML%sElement]", nm); *ret = jvs(X, b); return 0; }
 M(m_write) { BEGIN; (void)self; for (int i = 0; i < argc; i++) { char *s; uint32_t l; if (!str_arg(X, argv[i], &s, &l)) return 1; strbuf_append(&X->wbuf, s, l); free(s); } return 0; }
 M(m_writeln) { BEGIN; if (m_write(J, self, argc, argv, ret)) return 1; strbuf_append(&X->wbuf, "\n", 1); return 0; }
@@ -833,6 +908,7 @@ M(m_attachEvent) { BEGIN; uint32_t n = self_node(X, self); jstr *ty; if (js_to_s
 M(m_detachEvent) { BEGIN; uint32_t n = self_node(X, self); char *s = jsx_tostr(X, ARG(0), 0); if (!s) return 1; char b[80]; snprintf(b, sizeof b, "%s", strncmp(s, "on", 2) ? s : s + 2); free(s); jsx_remove_listener(X, n, js_intern(J, jsx_s(X, b)), ARG(1), 0, 1); return 0; }
 M(m_dispatchEvent) { BEGIN; uint32_t n = self_node(X, self); if (!jv_isobj(ARG(0))) return js_throw(J, 4, "Not an Event"); *ret = jv_bool(jsx_dispatch_event_obj(X, n, jv_obj(ARG(0)))); return 0; }
 M(m_createEvent) { BEGIN; (void)self; char name[32] = ""; if (argc) { js_to_cstr(J, argv[0], name, sizeof name); for (char *c = name; *c; c++) *c = (char)tolower((unsigned char)*c); }
+    if (!strcmp(name, "touchevent")) return err_dom(J, "NotSupportedError");
     jobj *e = jsx_make_event(X, "", 0, 0); jv map, p; size_t n = strlen(name); if (n && name[n - 1] == 's') name[n - 1] = 0;
     if (e && !js_get(J, J->keep, js_intern_cstr(J, "*evproto*"), &map) && jv_isobj(map) && !js_get(J, jv_obj(map), js_intern_cstr(J, name), &p) && jv_isobj(p)) e->proto = jv_obj(p);
     *ret = jv_fromobj(e); return 0; }
@@ -840,8 +916,8 @@ M(m_getComputedStyle) { BEGIN; (void)self; uint32_t n = jsx_node_of(X, ARG(0)); 
 
 static int list_get(JS *J, jobj *o, jstr *key, jv *out) {
     jsctx *X = CTX(J); jlist *l = o->hdata; if (!l) return 0; uint32_t ix; vec v; int r = 0;
-    if (key == J->a_length) { list_collect(X, l, &v); *out = jvn(v.len); vec_free(&v, sizeof(uint32_t)); return 1; }
-    if (js_str_index(key, &ix)) { list_collect(X, l, &v); *out = ix < v.len ? W(X, ((uint32_t *)v.data)[ix]) : JV_UNDEF; vec_free(&v, sizeof(uint32_t)); return 1; }
+    if (key == J->a_length) { uint32_t cn; list_ref(X, l, &cn); *out = jvn(cn); return 1; }
+    if (js_str_index(key, &ix)) { uint32_t cn; const uint32_t *ca = list_ref(X, l, &cn); *out = ix < cn ? W(X, ca[ix]) : JV_UNDEF; return 1; }
     char k[96]; keystr(key, k, sizeof k);
     if (!strcmp(k, "item") || !strcmp(k, "namedItem") || !strcmp(k, "toString") || !strcmp(k, "constructor") || !strcmp(k, "valueOf") || !strcmp(k, "hasOwnProperty")) return 0;
     if (l->kind == LK_OPTIONS && !strcmp(k, "selectedIndex")) { *out = jvn(select_index(X, l->root)); return 1; }
@@ -880,7 +956,13 @@ static int style_put(JS *J, jobj *o, jstr *key, jv val) {
     if (!found && cnt < 64) { snprintf(d[cnt].name, sizeof d[cnt].name, "%.47s", cn); snprintf(d[cnt].val, sizeof d[cnt].val, "%s", s); cnt++; }
     free(s); write_style_attr(X, n, d, cnt); return 1;
 }
-static const jhost h_style = { style_get, style_put, 0, 0, "CSSStyleDeclaration" };
+static int style_has(JS *J, jobj *o, jstr *key) {
+    (void)o; (void)J; char k[96], cn[96]; keystr(key, k, sizeof k);
+    if (!strcmp(k, "cssText") || !strcmp(k, "length") || !strcmp(k, "cssFloat")) return 1;
+    if (!strncmp(k, "webkit", 6) || !strncmp(k, "Webkit", 6) || !strncmp(k, "moz", 3) || !strncmp(k, "Moz", 3) || !strncmp(k, "ms", 2) || !strncmp(k, "-", 1)) return 0;
+    css_name(k, cn, sizeof cn); return prop_lookup(cn) >= 0;
+}
+static const jhost h_style = { style_get, style_put, style_has, 0, "CSSStyleDeclaration" };
 M(m_style_getPropertyValue) { BEGIN; if (!jv_isobj(self)) return 0; char *s; uint32_t l; if (!str_arg(X, ARG(0), &s, &l)) return 1; uint32_t id = (uint32_t)(uintptr_t)jv_obj(self)->hdata, n = id & 0x7fffffffu;
     if (id >> 31) { char b[160]; *ret = computed_value(X, n, s, b, sizeof b) ? jvs(X, b) : jvs(X, ""); free(s); return 0; }
     decl_s d[64]; const char *v = attr(X, n, "style"); int cnt = v ? parse_style_attr(v, d, 64) : 0; *ret = jvs(X, ""); for (int i = cnt - 1; i >= 0; i--) if (!strcasecmp(d[i].name, s)) { *ret = jvs(X, d[i].val); break; } free(s); return 0; }
@@ -899,12 +981,12 @@ static int n_value(JS *J, jv self, int argc, jv *argv, jv *ret) {
 }
 static int n_reflect_get(JS *J, jv self, int argc, jv *argv, jv *ret) {
     (void)argc; (void)argv; jstr *key = jv_str(jv_obj(J->callee)->prim);
-    if (jv_isobj(self) && jv_obj(self)->host == &h_node) { if (node_get(J, jv_obj(self), key, ret) < 0) return 1; }
+    if (jv_isobj(self) && jv_obj(self)->host == &h_node) { jsctx *X = CTX(J); int was = X->builtins_marked; X->builtins_marked = 0; int r = node_get(J, jv_obj(self), key, ret); X->builtins_marked = was; if (r < 0) return 1; }
     return 0;
 }
 static int n_reflect_set(JS *J, jv self, int argc, jv *argv, jv *ret) {
     jstr *key = jv_str(jv_obj(J->callee)->prim); (void)ret; jv v = argc ? argv[0] : JV_UNDEF;
-    if (jv_isobj(self) && jv_obj(self)->host == &h_node) { int r = node_put(J, jv_obj(self), key, v); if (r < 0) return 1; if (!r) return js_define(J, jv_obj(self), key, v, 0); }
+    if (jv_isobj(self) && jv_obj(self)->host == &h_node) { jsctx *X = CTX(J); int was = X->builtins_marked; X->builtins_marked = 0; int r = node_put(J, jv_obj(self), key, v); X->builtins_marked = was; if (r < 0) return 1; if (!r) return js_define(J, jv_obj(self), key, v, 0); }
     return 0;
 }
 static int n_reflect(JS *J, jv self, int argc, jv *argv, jv *ret) {
@@ -921,7 +1003,7 @@ static const jhost h_node = { node_get, node_put, node_has, 0, "HTMLElement" };
 void jsx_mark(JS *J) {
     jsctx *X = CTX(J); for (uint32_t i = 0; i < X->nwrap; i++) if (X->wrap[i]) js_gc_mark(J, jv_fromobj(X->wrap[i]));
     for (uint32_t i = 0; i < X->natoms; i++) if (X->atoms[i]) js_gc_mark(J, jv_fromstr(X->atoms[i]));
-    for (int i = 0; i < 32; i++) if (X->iface[i]) js_gc_mark(J, jv_fromobj(X->iface[i]));
+    for (int i = 0; i < JSX_NIFACE; i++) if (X->iface[i]) js_gc_mark(J, jv_fromobj(X->iface[i]));
     if (X->proto_xhr) js_gc_mark(J, jv_fromobj(X->proto_xhr));
     if (X->proto_tokens) js_gc_mark(J, jv_fromobj(X->proto_tokens)); if (X->proto_storage) js_gc_mark(J, jv_fromobj(X->proto_storage));
     js_gc_mark(J, jv_fromobj(X->proto_node)); js_gc_mark(J, jv_fromobj(X->proto_list)); js_gc_mark(J, jv_fromobj(X->proto_style)); js_gc_mark(J, jv_fromobj(X->proto_event));

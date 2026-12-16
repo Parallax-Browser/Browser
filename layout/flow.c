@@ -100,16 +100,16 @@ void lb_replaced_size(layout *L, uint32_t id, lu cbw, lu *w, lu *h) {
     lu iw = -1, ih = -1; lu lh = lb_font_lh(c);
     switch (b->rk) {
     case RK_IMG: case RK_INPUT_IMAGE:
-        if (b->iw > 0 && b->ih > 0) { iw = b->iw * 64; ih = b->ih * 64; }
+        if (b->iw > 0 && b->ih > 0) { iw = (lu)(b->iw * 64 * cs_zoom); ih = (lu)(b->ih * 64 * cs_zoom); }
         else { iw = 0; ih = 0; }
         break;
     case RK_INPUT_TEXT: case RK_ISINDEX: { int n = attr_int(d, b->node, dom_a_atom[A_size], 20); lu avg = ctl_avg(c), mx = ctl_max(c); iw = avg * n + (mx - avg); ih = lh;
-        const char *ft = dom_attr_a(d, b->node, dom_a_atom[A_type]); if (ft && (ft[0] == 'f' || ft[0] == 'F') && iw < 240 * 64) iw = 240 * 64; break; }
-    case RK_INPUT_CHECK: case RK_INPUT_RADIO: iw = ih = 13 * 64; break;
+        const char *ft = dom_attr_a(d, b->node, dom_a_atom[A_type]); if (ft && (ft[0] == 'f' || ft[0] == 'F') && iw < PX(240)) iw = PX(240); break; }
+    case RK_INPUT_CHECK: case RK_INPUT_RADIO: iw = ih = PX(13); break;
     case RK_PROGRESS: iw = c->font_size * 10; ih = c->font_size; break;
     case RK_METER: iw = c->font_size * 5; ih = c->font_size; break;
-    case RK_INPUT_RANGE: iw = 129 * 64; ih = 16 * 64; break;
-    case RK_INPUT_COLOR: iw = 50 * 64; ih = 27 * 64; break;
+    case RK_INPUT_RANGE: iw = PX(129); ih = PX(16); break;
+    case RK_INPUT_COLOR: iw = PX(50); ih = PX(27); break;
     case RK_INPUT_BUTTON: {
         const char *v = dom_attr_a(d, b->node, dom_a_atom[A_value]); const char *t = dom_attr_a(d, b->node, dom_a_atom[A_type]);
         if (!v) v = (t && (t[0] == 'r' || t[0] == 'R')) ? "Reset" : (t && (t[0] == 'b' || t[0] == 'B')) ? "" : "Submit";
@@ -127,13 +127,13 @@ void lb_replaced_size(layout *L, uint32_t id, lu cbw, lu *w, lu *h) {
                 lu tw = lb_text_width(c, tx, (uint32_t)strlen(tx)); if (tw > mw) mw = tw;
             }
         }
-        iw = mw + (multiple || size > 1 ? 4 * 64 : 20 * 64); if (!nopt) iw = 24 * (lu)64;
-        int rows = size > 1 ? size : multiple ? 4 : 1; ih = rows == 1 ? lh : (lu)rows * (lh + 2 * 64) - 2 * 64; break; }
-    case RK_TEXTAREA: { int cols = attr_int(d, b->node, dom_a_atom[A_cols], 20), rows = attr_int(d, b->node, dom_a_atom[A_rows], 2); iw = ctl_avg(c) * cols + 15 * 64; ih = lh * rows; break; }
-    case RK_CANVAS: iw = (lu)b->iw * 64; ih = (lu)b->ih * 64; break;
-    case RK_VIDEO: iw = b->iw > 0 ? (lu)b->iw * 64 : 300 * 64; ih = b->ih > 0 ? (lu)b->ih * 64 : 150 * 64; break;
-    case RK_AUDIO: iw = 300 * 64; ih = 32 * 64; break;
-    case RK_IFRAME: case RK_EMBED: case RK_OBJECT: case RK_FRAME: iw = 300 * 64; ih = 150 * 64; break;
+        iw = mw + (multiple || size > 1 ? PX(4) : PX(20)); if (!nopt) iw = PX(24);
+        int rows = size > 1 ? size : multiple ? 4 : 1; ih = rows == 1 ? lh : (lu)rows * (lh + PX(2)) - PX(2); break; }
+    case RK_TEXTAREA: { int cols = attr_int(d, b->node, dom_a_atom[A_cols], 20), rows = attr_int(d, b->node, dom_a_atom[A_rows], 2); iw = ctl_avg(c) * cols + PX(15); ih = lh * rows; break; }
+    case RK_CANVAS: iw = (lu)(b->iw * 64 * cs_zoom); ih = (lu)(b->ih * 64 * cs_zoom); break;
+    case RK_VIDEO: iw = b->iw > 0 ? (lu)(b->iw * 64 * cs_zoom) : PX(300); ih = b->ih > 0 ? (lu)(b->ih * 64 * cs_zoom) : PX(150); break;
+    case RK_AUDIO: iw = PX(300); ih = PX(32); break;
+    case RK_IFRAME: case RK_EMBED: case RK_OBJECT: case RK_FRAME: iw = PX(300); ih = PX(150); break;
     default: iw = 0; ih = 0; break;
     }
     int indef = cbw < 0;

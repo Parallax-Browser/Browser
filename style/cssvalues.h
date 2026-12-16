@@ -1,4 +1,5 @@
 #ifndef CS_VALUES_H
+extern float cs_zoom;
 #define CS_VALUES_H
 #include "style.h"
 typedef struct { double fs, rem, vw, vh; } cs_calc_ctx;

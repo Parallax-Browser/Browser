@@ -17,6 +17,16 @@ void *plat_alloc(size_t n) { return calloc(1, n); }
 void plat_free(void *p, size_t n) { (void)n; free(p); }
 #else
 #include <sys/mman.h>
+#include <malloc.h>
+size_t plat_mem_available(void) {
+    static long cap = -1; if (cap < 0) { const char *e = getenv("PARALLAX_MEMORY_MB"); cap = e ? atol(e) : 0; }
+    if (cap <= 0) return (size_t)-1;
+#ifdef __GLIBC__
+    struct mallinfo2 m = mallinfo2(); size_t used = m.uordblks + m.hblkhd, all = (size_t)cap << 20; return used < all ? all - used : 0;
+#else
+    return (size_t)-1;
+#endif
+}
 #define PLAT_MMAP_MIN (128u * 1024u)
 void *plat_alloc(size_t n) {
     if (n < PLAT_MMAP_MIN) return calloc(1, n ? n : 1);
@@ -43,7 +53,12 @@ double plat_tz_offset_ms(double utc_ms) {
     return (double)(s - as_local) * 1000.0;
 }
 void plat_sleep_ms(unsigned ms) { struct timespec t = { ms / 1000, (long)(ms % 1000) * 1000000L }; while (nanosleep(&t, &t) && errno == EINTR) {} }
+#ifdef __ANDROID_PORT__
+#include <android/log.h>
+void plat_log(const char *m) { __android_log_print(ANDROID_LOG_INFO, "parallax", "%s", m); }
+#else
 void plat_log(const char *m) { fputs(m, stderr); fputc('\n', stderr); }
+#endif
 plat_socket *plat_socket_open(const char *host, uint16_t port) {
     char service[16]; snprintf(service,sizeof service,"%u",(unsigned)port);
     struct addrinfo hints,*res=0,*p=0;

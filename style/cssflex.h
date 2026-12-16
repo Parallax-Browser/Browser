@@ -47,10 +47,25 @@ static int pair_len(emit *e, const vlist *vl, int p0, int p1, int allow_auto) {
     for (int i = 0; i < vl->n; i++) { if (allow_auto && tok_is(vl, i, "auto")) { kind[i] = K_AUTO; a[i] = b[i] = 0; } else if (parse_len(vl, &vl->v[i], 1, 1, &a[i], &b[i])) kind[i] = K_LEN; else return 0; }
     put(e, p0, kind[0], a[0], b[0]); put(e, p1, kind[vl->n - 1], a[vl->n - 1], b[vl->n - 1]); return 1;
 }
+static uint32_t intern_hash(const char *str, uint32_t len) { uint32_t h = 2166136261u; for (uint32_t i = 0; i < len; i++) h = (h ^ (unsigned char)str[i]) * 16777619u; return h; }
+static int intern_grow(cs_set *s) {
+    uint32_t cap = s->interncap ? s->interncap * 2 : 256, *t = calloc(cap, sizeof *t); if (!t) return 0;
+    for (uint32_t i = 0; i < s->interncap; i++) {
+        uint32_t off = s->intern[i]; if (!off || off >= s->extra.len) continue;
+        const char *str = (const char *)s->extra.data + off; uint32_t k = intern_hash(str, (uint32_t)strlen(str)) & (cap - 1);
+        while (t[k]) k = (k + 1) & (cap - 1);
+        t[k] = off;
+    }
+    free(s->intern); s->intern = t; s->interncap = cap; return 1;
+}
 static uint32_t extra_intern(cs_set *s, const char *str, uint32_t len) {
-    const char *base = (const char *)s->extra.data; size_t n = s->extra.len, at = 1;
-    while (base && at + len < n) { const char *q = memchr(base + at, len ? str[0] : 0, n - at - len); if (!q) break; at = (size_t)(q - base); if (!base[at - 1] && !base[at + len] && !memcmp(base + at, str, len)) return (uint32_t)at; at++; }
-    return cs_extra_add(s, str, len);
+    if ((s->ninterned + 1) * 2 > s->interncap && !intern_grow(s)) return cs_extra_add(s, str, len);
+    uint32_t k = intern_hash(str, len) & (s->interncap - 1);
+    for (; s->intern[k]; k = (k + 1) & (s->interncap - 1)) {
+        uint32_t off = s->intern[k]; const char *have = (const char *)s->extra.data + off;
+        if (off + len < s->extra.len && !have[-1] && !have[len] && !memcmp(have, str, len)) return off;
+    }
+    s->ninterned++; return s->intern[k] = cs_extra_add(s, str, len);
 }
 static int css_time(const vlist *vl, uint32_t i) {
     if (i >= (uint32_t)vl->n || vl->v[i].type != T_DIM) return -1;

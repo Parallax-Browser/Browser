@@ -188,7 +188,7 @@ int url_parse(url *u, const char *base, const char *input) {
     const char *q = strchr(strbuf_cstr(&u->path), '?');
     if (q) { uint32_t at = (uint32_t)(q - strbuf_cstr(&u->path)); strbuf_truncate(&u->query, 0); strbuf_append(&u->query, q + 1, (uint32_t)strlen(q + 1)); strbuf_truncate(&u->path, at); }
     if (!u->path.len && u->hierarchical) strbuf_append_cstr(&u->path, "/");
-    normalize_path(&u->path);
+    if (u->hierarchical || (u->path.len && strbuf_cstr(&u->path)[0] == '/')) normalize_path(&u->path);
     return u->scheme.len != 0;
 }
 int url_serialize(const url *u, strbuf *out) {

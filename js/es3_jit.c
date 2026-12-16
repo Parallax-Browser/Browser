@@ -4,9 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(DISABLE_JIT) && ((defined(__x86_64__) && defined(__linux__)) || (defined(__PPC__) && !defined(__powerpc64__)))
+#if !defined(DISABLE_JIT) && ((defined(__x86_64__) && defined(__linux__)) || (defined(__PPC__) && !defined(__powerpc64__)) || defined(__aarch64__))
 #define _JIT 1
-#ifdef HW_RVL
+#if defined(__WIIU__)
+#include "../platform/wiiu/wiiu.h"
+#elif defined(HW_RVL)
 #include <malloc.h>
 #include <ogc/cache.h>
 #else
@@ -18,8 +20,10 @@
 #define MAX_VARS 32
 #define MAX_ARR 8
 #define MAX_MATH 8
-#define MAX_DEPTH 12
-#define MAX_FUNCS 64
+#define MAX_DEPTH 9
+#define MAX_FUNCS 512
+#define MAX_POOL 64
+#define MAX_PFIX 256
 #define MAX_CODE 32768
 #define MAX_LOCALS 16
 
@@ -47,7 +51,11 @@ typedef struct {
     int stored, raw_read;
     label bail, halt;
     struct { jstr *name; uint8_t slot, ready; } local[MAX_LOCALS]; int nlocal;
+    int counting; uint32_t use[MAX_VARS]; int8_t cache[MAX_VARS]; int8_t cslot[8]; int ncache;
+    uint64_t pool[MAX_POOL]; int npool; struct { uint32_t at; uint16_t k; } pfix[MAX_PFIX]; int npfix; uint32_t pbase;
 } as;
+static void cache_flush(as *a);
+static void cache_reload(as *a);
 enum { REL_LT, REL_GT, REL_LE, REL_GE, REL_EQ };
 static void add_fixup(as *a, label *l) { if (l->n >= MAX_FIXUPS) { a->bad = 1; return; } l->at[l->n++] = a->n; }
 static void be_patch(as *a, uint32_t at, uint32_t target);
@@ -81,10 +89,24 @@ static uint64_t h_more(jitctx *c) {
 }
 #ifdef __x86_64__
 #include "es3_jit_x86.h"
+#elif defined(__aarch64__)
+#include "es3_jit_a64.h"
 #else
 #include "es3_jit_ppc.h"
 #endif
 
+static void be_load_var(as *a, int reg, int slot) {
+    if (a->counting && slot < MAX_VARS) a->use[slot] += 1u + 8u * (uint32_t)a->inner;
+    int c = slot < MAX_VARS ? a->cache[slot] : -1;
+    if (c >= 0) be_mov(a, reg, CACHE0 + c); else be_load_mem(a, reg, slot);
+}
+static void be_store_var(as *a, int slot, int reg) {
+    if (a->counting && slot < MAX_VARS) a->use[slot] += 1u + 8u * (uint32_t)a->inner;
+    int c = slot < MAX_VARS ? a->cache[slot] : -1;
+    if (c >= 0) be_mov(a, CACHE0 + c, reg); else be_store_mem(a, slot, reg);
+}
+static void cache_flush(as *a) { for (int k = 0; k < a->ncache; k++) be_store_mem(a, a->cslot[k], CACHE0 + k); }
+static void cache_reload(as *a) { for (int k = 0; k < a->ncache; k++) be_load_mem(a, CACHE0 + k, a->cslot[k]); }
 static void arith(as *a, int op, int d) {
     switch (op) {
     case OP_ADD: be_add(a, d, d + 1); return;
@@ -377,11 +399,15 @@ static void stmt(as *a, node *s, int depth) {
     a->bad = 1;
 }
 static void copy_vars(as *a, uint32_t nv, uint32_t to, uint32_t from) {
-    for (uint32_t i = 0; i < nv; i++) { be_load_var(a, SCRATCH, (int)(from + i)); be_store_var(a, (int)(to + i), SCRATCH); }
+    for (uint32_t i = 0; i < nv; i++) { be_load_mem(a, SCRATCH, (int)(from + i)); be_store_mem(a, (int)(to + i), SCRATCH); }
 }
 static int make_executable(struct jitfn *f, const uint8_t *buf, uint32_t n) {
     union { void *p; loop_fn fn; } u;
-#ifdef HW_RVL
+#if defined(__WIIU__)
+    f->size = (n + 31u) & ~31u;
+    f->mem = wiiu_code_alloc(f->size); if (!f->mem) return 0;
+    if (!wiiu_code_write(f->mem, buf, n)) { wiiu_code_free(f->mem, f->size); f->mem = 0; return 0; }
+#elif defined(HW_RVL)
     f->size = (n + 31u) & ~31u;
     f->mem = memalign(32, f->size); if (!f->mem) return 0;
     memcpy(f->mem, buf, n);
@@ -391,6 +417,9 @@ static int make_executable(struct jitfn *f, const uint8_t *buf, uint32_t n) {
     f->mem = mmap(0, f->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (f->mem == MAP_FAILED) return 0;
     memcpy(f->mem, buf, n);
+#ifdef __aarch64__
+    __builtin___clear_cache((char *)f->mem, (char *)f->mem + n);
+#endif
 #ifdef __PPC__
     for (uint32_t i = 0; i < n; i += 32) __asm__ volatile("dcbst 0,%0" : : "r"((char *)f->mem + i) : "memory");
     __asm__ volatile("sync");
@@ -402,36 +431,57 @@ static int make_executable(struct jitfn *f, const uint8_t *buf, uint32_t n) {
     u.p = f->mem; f->fn = u.fn; return 1;
 }
 static void release_code(struct jitfn *f) {
-#ifdef HW_RVL
+#if defined(__WIIU__)
+    wiiu_code_free(f->mem, f->size);
+#elif defined(HW_RVL)
     free(f->mem);
 #else
     munmap(f->mem, f->size);
 #endif
 }
-static int compile(JS *J, struct jitfn *f, node *n) {
-    uint8_t *buf = malloc(MAX_CODE); if (!buf) return 0;
-    as a; memset(&a, 0, sizeof a); a.c = buf; a.f = f; a.J = J;
+static int emit_loop(as *a, node *n, int snap, uint32_t nv) {
     node *test = n->type == N_FOR ? n->b : n->a, *body = n->type == N_FOR ? n->d : n->b, *update_ = n->type == N_FOR ? n->c : 0;
-    be_prologue(&a);
-    uint32_t top = a.n; label out_of_budget = { 0 }, finished = { 0 }, snapshot = { 0 };
-    be_if_no_budget(&a, &out_of_budget);
-    be_jump(&a, &snapshot);
-    uint32_t start = a.n;
-    jloop l = { 0, { { 0 }, 0 }, { { 0 }, 0 } }; a.loop = &l;
-    if (test) cond(&a, test, 0, 0, &finished);
-    stmt(&a, body, 0);
-    be_place(&a, &l.cont);
-    if (update_) effect(&a, update_);
-    be_dec_budget(&a);
-    be_jump_back(&a, top);
-    be_place(&a, &finished); be_place(&a, &l.brk); be_exit(&a, R_DONE, 1);
-    be_place(&a, &a.halt); be_exit(&a, R_HALT, 0);
-    if (a.bail.n) { be_place(&a, &a.bail); copy_vars(&a, f->nvars, 0, MAX_VARS); be_exit(&a, R_BAIL, 1); }
-    be_place(&a, &snapshot); if (a.raw_read) copy_vars(&a, f->nvars, MAX_VARS, 0); be_jump_back(&a, start);
-    be_place(&a, &out_of_budget); be_exit(&a, 0, 1);
-    int ok = !a.bad;
-    if (ok) ok = make_executable(f, buf, a.n);
-    free(buf); return ok;
+    be_prologue(a);
+    cache_reload(a);
+    label out_of_budget = { 0 }, finished = { 0 };
+    be_if_no_budget(a, &out_of_budget);
+    uint32_t top = a->n;
+    if (snap) { cache_flush(a); copy_vars(a, nv, MAX_VARS, 0); }
+    jloop l = { 0, { { 0 }, 0 }, { { 0 }, 0 } }; a->loop = &l;
+    if (test) cond(a, test, 0, 0, &finished);
+    stmt(a, body, 0);
+    be_place(a, &l.cont);
+    if (update_) effect(a, update_);
+    be_loop_back(a, top);
+    be_jump(a, &out_of_budget);
+    be_place(a, &finished); be_place(a, &l.brk); cache_flush(a); be_exit(a, R_DONE, 1);
+    be_place(a, &a->halt); cache_flush(a); be_exit(a, R_HALT, 0);
+    if (a->bail.n) { be_place(a, &a->bail); copy_vars(a, a->f->nvars, 0, MAX_VARS); be_exit(a, R_BAIL, 1); }
+    be_place(a, &out_of_budget); cache_flush(a); be_exit(a, 0, 1);
+    be_finish(a);
+    return !a->bad && (!a->raw_read || (snap && a->f->nvars <= nv));
+}
+static int compile(JS *J, struct jitfn *f, node *n) {
+    uint8_t *buf = malloc(MAX_CODE); as *a = malloc(sizeof *a);
+    if (!buf || !a) { free(buf); free(a); return 0; }
+    uint32_t use[MAX_VARS], nv = 0; int ok = 0, snap = 1;
+    for (int pass = 0; pass < 3 && !ok; pass++) {
+        memset(a, 0, sizeof *a); memset(a->cache, -1, sizeof a->cache); a->c = buf; a->f = f; a->J = J;
+        memset(f, 0, sizeof *f);
+        if (pass == 0) a->counting = 1;
+        else if (pass == 1) {
+            for (int k = 0; k < NCACHE; k++) {
+                int best = -1; for (int i = 0; i < MAX_VARS; i++) if (use[i] && a->cache[i] < 0 && (best < 0 || use[i] > use[best])) best = i;
+                if (best < 0) break;
+                a->cache[best] = (int8_t)k; a->cslot[k] = (int8_t)best; a->ncache = k + 1;
+            }
+            if (!a->ncache) continue;
+        }
+        ok = emit_loop(a, n, pass == 0 ? 1 : snap, pass == 0 ? MAX_VARS : nv);
+        if (pass == 0) { if (!ok) break; memcpy(use, a->use, sizeof use); snap = a->raw_read; nv = f->nvars; ok = 0; }
+    }
+    if (ok) ok = make_executable(f, buf, a->n);
+    free(buf); free(a); return ok;
 }
 
 int js_jit_loop(JS *J, node *n) {

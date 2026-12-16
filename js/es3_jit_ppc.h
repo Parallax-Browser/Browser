@@ -1,4 +1,4 @@
-#define FRAME 160
+#define FRAME 192
 #define V(d) (14 + (d))
 static void word(as *a, uint32_t w) {
     if (a->n + 4 > MAX_CODE) { a->bad = 1; return; }
@@ -30,11 +30,15 @@ static void be_jump_back(as *a, uint32_t target) { uint32_t at = a->n; word(a, 1
 static void bc(as *a, int bi, int when_set, label *l) { add_fixup(a, l); word(a, 16u << 26 | (uint32_t)(when_set ? 12 : 4) << 21 | (uint32_t)bi << 16); }
 
 static void be_mov(as *a, int d, int s) { if (d != s) fmr(a, V(d), V(s)); }
-static void be_load_var(as *a, int reg, int slot) { lfd(a, V(reg), slot * 8, 31); }
-static void be_store_var(as *a, int slot, int reg) { stfd(a, V(reg), slot * 8, 31); }
+static void be_load_mem(as *a, int reg, int slot) { lfd(a, V(reg), slot * 8, 31); }
+static void be_store_mem(as *a, int slot, int reg) { stfd(a, V(reg), slot * 8, 31); }
 static void load_constant(as *a, int freg, double v) {
-    uint32_t w[2]; memcpy(w, &v, 8);
-    address(a, 0, w[0]); stw(a, 0, 8, 1); address(a, 0, w[1]); stw(a, 0, 12, 1); lfd(a, freg, 8, 1);
+    uint64_t u; memcpy(&u, &v, 8);
+    int k = 0; while (k < a->npool && a->pool[k] != u) k++;
+    if (k == a->npool) { if (k == MAX_POOL) { a->bad = 1; return; } a->pool[a->npool++] = u; }
+    if (a->npfix == MAX_PFIX) { a->bad = 1; return; }
+    a->pfix[a->npfix].at = a->n; a->pfix[a->npfix].k = (uint16_t)k; a->npfix++;
+    lfd(a, freg, 0, 28);
 }
 static void be_const(as *a, int reg, double v) { load_constant(a, V(reg), v); }
 static void be_add(as *a, int d, int s) { aform(a, V(d), V(d), V(s), 0, 21); }
@@ -146,21 +150,31 @@ static void be_store(as *a, int kind) {
     }
 }
 static void saved_registers(as *a, int restore) {
-    for (int r = 29; r <= 31; r++) if (restore) lwz(a, r, 24 + (r - 29) * 4, 1); else stw(a, r, 24 + (r - 29) * 4, 1);
-    for (int i = 0; i < MAX_DEPTH + 3; i++) {
-        int f = i < MAX_DEPTH ? V(i) : 29 + (i - MAX_DEPTH);
-        if (restore) lfd(a, f, 40 + i * 8, 1); else stfd(a, f, 40 + i * 8, 1);
-    }
+    for (int r = 28; r <= 31; r++) if (restore) lwz(a, r, 24 + (r - 28) * 4, 1); else stw(a, r, 24 + (r - 28) * 4, 1);
+    for (int f = 14; f <= 31; f++) if (restore) lfd(a, f, 40 + (f - 14) * 8, 1); else stfd(a, f, 40 + (f - 14) * 8, 1);
 }
 static void be_prologue(as *a) {
     dform(a, 37, 1, 1, -FRAME);
     word(a, 0x7C0802A6u); stw(a, 0, FRAME + 4, 1);
     saved_registers(a, 0);
     mr(a, 31, 3); mr(a, 30, 4); mr(a, 29, 5);
+    word(a, 0x48000005u); a->pbase = a->n; word(a, 0x7F8802A6u);
     load_constant(a, 29, 0.0); load_constant(a, 30, 4503599627370496.0); load_constant(a, 31, 4503601774854144.0);
 }
+static void be_finish(as *a) {
+    if (a->bad) return;
+    while (a->n & 7) word(a, 0x60000000u);
+    uint32_t at = a->n;
+    for (int k = 0; k < a->npool; k++) { uint32_t w[2]; memcpy(w, &a->pool[k], 8); word(a, w[0]); word(a, w[1]); }
+    if (a->bad) return;
+    for (int i = 0; i < a->npfix; i++) {
+        uint32_t disp = at + 8u * a->pfix[i].k - a->pbase, w;
+        if (disp > 32767) { a->bad = 1; return; }
+        memcpy(&w, a->c + a->pfix[i].at, 4); w |= disp; memcpy(a->c + a->pfix[i].at, &w, 4);
+    }
+}
 static void be_if_no_budget(as *a, label *l) { dform(a, 11, 0, 30, 0); bc(a, 2, 1, l); }
-static void be_dec_budget(as *a) { addi(a, 30, 30, -1); }
+static void be_loop_back(as *a, uint32_t target) { addi(a, 30, 30, -1); dform(a, 11, 0, 30, 0); uint32_t at = a->n; word(a, 16u << 26 | 4u << 21 | 2u << 16); if (!a->bad) be_patch(a, at, target); }
 static void be_budget(as *a) {
     label go_on = { 0 };
     addi(a, 30, 30, -1); dform(a, 11, 0, 30, 0); bc(a, 2, 0, &go_on);
@@ -175,3 +189,5 @@ static void be_exit(as *a, uint64_t flag, int with_budget) {
     lwz(a, 0, FRAME + 4, 1); word(a, 0x7C0803A6u); addi(a, 1, 1, FRAME); word(a, 0x4E800020u);
 }
 #define SCRATCH 0
+#define CACHE0 MAX_DEPTH
+#define NCACHE 6

@@ -38,12 +38,12 @@ static cval c_value(cpars *q) {
             char u[8]; size_t n = 0; while (isalpha((unsigned char)*p)) { if (n + 1 < sizeof u) u[n++] = (char)tolower((unsigned char)*p); p++; } u[n] = 0;
             const cs_calc_ctx *c = q->c;
             if (!n) { v.num = x; v.is_num = 1; }
-            else if (!strcmp(u, "px")) v.px = x; else if (!strcmp(u, "em")) v.px = x * c->fs; else if (!strcmp(u, "rem")) v.px = x * c->rem;
+            else if (!strcmp(u, "px")) v.px = x * cs_zoom; else if (!strcmp(u, "em")) v.px = x * c->fs; else if (!strcmp(u, "rem")) v.px = x * c->rem;
             else if (!strcmp(u, "ex") || !strcmp(u, "ch")) v.px = x * c->fs * 0.5;
-            else if (!strcmp(u, "vw") || !strcmp(u, "dvw") || !strcmp(u, "svw") || !strcmp(u, "lvw")) v.px = x * c->vw / 100;
-            else if (!strcmp(u, "vh") || !strcmp(u, "dvh") || !strcmp(u, "svh") || !strcmp(u, "lvh")) v.px = x * c->vh / 100;
-            else if (!strcmp(u, "vmin")) v.px = x * (c->vw < c->vh ? c->vw : c->vh) / 100; else if (!strcmp(u, "vmax")) v.px = x * (c->vw > c->vh ? c->vw : c->vh) / 100;
-            else if (!strcmp(u, "pt")) v.px = x * 96 / 72; else if (!strcmp(u, "pc")) v.px = x * 16; else if (!strcmp(u, "in")) v.px = x * 96; else if (!strcmp(u, "cm")) v.px = x * 96 / 2.54; else if (!strcmp(u, "mm")) v.px = x * 96 / 25.4; else if (!strcmp(u, "q")) v.px = x * 96 / 101.6;
+            else if (!strcmp(u, "vw") || !strcmp(u, "dvw") || !strcmp(u, "svw") || !strcmp(u, "lvw")) v.px = x * c->vw / 100 * cs_zoom;
+            else if (!strcmp(u, "vh") || !strcmp(u, "dvh") || !strcmp(u, "svh") || !strcmp(u, "lvh")) v.px = x * c->vh / 100 * cs_zoom;
+            else if (!strcmp(u, "vmin")) v.px = x * (c->vw < c->vh ? c->vw : c->vh) / 100 * cs_zoom; else if (!strcmp(u, "vmax")) v.px = x * (c->vw > c->vh ? c->vw : c->vh) / 100 * cs_zoom;
+            else if (!strcmp(u, "pt")) v.px = x * 96 / 72 * cs_zoom; else if (!strcmp(u, "pc")) v.px = x * 16 * cs_zoom; else if (!strcmp(u, "in")) v.px = x * 96 * cs_zoom; else if (!strcmp(u, "cm")) v.px = x * 96 / 2.54 * cs_zoom; else if (!strcmp(u, "mm")) v.px = x * 96 / 25.4 * cs_zoom; else if (!strcmp(u, "q")) v.px = x * 96 / 101.6;
             else q->bad = 1;
         }
         q->p = p;

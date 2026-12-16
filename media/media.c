@@ -1,5 +1,7 @@
 #include "media_backend.h"
 #include <stdlib.h>
+#include <stdio.h>
+#include "../platform/platform.h"
 #include <string.h>
 
 typedef struct { const uint8_t *data; size_t n; } memsrc;
@@ -30,7 +32,13 @@ media *media_open(const uint8_t *data, size_t n) {
 }
 void media_close(media *m) { if (m) m->ops->close(m); }
 void media_info(const media *m, int *w, int *h, double *duration, int *has_video, int *has_audio) { m->ops->info(m, w, h, duration, has_video, has_audio); }
-const uint8_t *media_frame(media *m, double t, int w, int h) { return m->ops->frame(m, t, w, h); }
+const uint8_t *media_frame(media *m, double t, int w, int h) {
+    static int on = -1; static uint64_t acc, calls, worst, last; if (on < 0) on = getenv("PARALLAX_TIMING") != 0;
+    if (!on) return m->ops->frame(m, t, w, h);
+    uint64_t a = plat_now_ms(); const uint8_t *r = m->ops->frame(m, t, w, h); uint64_t d = plat_now_ms() - a; acc += d; calls++; if (d > worst) worst = d;
+    if (a - last >= 1000) { fprintf(stderr, "[time] media_frame %u calls %u ms total, worst %u ms (%dx%d)\n", (unsigned)calls, (unsigned)acc, (unsigned)worst, w, h); acc = calls = worst = 0; last = a; }
+    return r;
+}
 int media_audio(media *m, int16_t *out, int frames) { return m->ops->audio(m, out, frames); }
 void media_audio_seek(media *m, double t) { m->ops->audio_seek(m, t); }
 double media_audio_pos(const media *m) { return m->ops->audio_pos(m); }

@@ -196,6 +196,7 @@ uint32_t dom_append(dom_document *d, uint32_t parent, uint32_t child) {
     if (p->last) node(d,p->last)->next=child;
     else p->first=child;
     p->last=child;
+    d->lver++;
     if (get_type(c) == DOM_ELEMENT) d->version++;
     if (d->mutated) { if (old_parent) d->mutated(d->mutated_ctx, 2, old_id, child, 0); d->mutated(d->mutated_ctx, 1, parent, child, 0); }
     return child;
@@ -213,6 +214,7 @@ uint32_t dom_insert_before(dom_document *d, uint32_t parent, uint32_t child, uin
     if (b->prev) node(d,b->prev)->next=child;
     else p->first=child;
     b->prev=child;
+    d->lver++;
     if (get_type(c) == DOM_ELEMENT) d->version++;
     if (d->mutated) d->mutated(d->mutated_ctx, 1, parent, child, 0);
     return child;
@@ -226,6 +228,7 @@ void dom_remove(dom_document *d, uint32_t id) {
     }
     uint32_t old = n->parent;
     n->parent=n->prev=n->next=0;
+    d->lver++;
     if (get_type(n) == DOM_ELEMENT) d->version++;
     if (old && d->mutated) d->mutated(d->mutated_ctx, 2, old, id, 0);
 }
@@ -248,6 +251,7 @@ int dom_set_attribute(dom_document *d,uint32_t element,const char *name,const ch
     uint32_t name_id=atom_intern(&d->names,lower,(uint32_t)strlen(lower));
     uint32_t value_id=text_store(d,value);
     uint32_t prev=0;
+    d->lver++;
     if (!strcmp(lower, "name")) d->version++;
     if (d->mutated) d->mutated(d->mutated_ctx, 3, element, 0, lower);
     for(uint32_t id=n->data;id;){dom_attr*a=(dom_attr*)pool_get(&d->attrs,id);if(a->name==name_id){a->value=value_id;return 1;}prev=id;id=a->next;}
@@ -267,6 +271,7 @@ const char *dom_get_attribute(dom_document *d,uint32_t element,const char *name)
     return 0;
 }
 void dom_remove_attribute(dom_document *d,uint32_t element,const char *name) {
+    if (d) d->lver++;
     if (d && name && !strcasecmp(name, "name")) d->version++;
     if (d && d->mutated && name && dom_get_attribute(d, element, name)) d->mutated(d->mutated_ctx, 3, element, 0, name);
     dom_node*n=node(d,element);if(!n||!name)return;

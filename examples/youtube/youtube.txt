@@ -1,0 +1,4 @@
+url https://m.youtube.com/
+keyboard
+blocklist blocklist.txt
+script adblock.user.js

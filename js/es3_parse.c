@@ -17,6 +17,7 @@ typedef struct {
     struct lbl { jstr *name; struct lbl *up; int loop; } *labels;
     struct nent { const void *list; jstr *name; node *tail; } *names; uint32_t nnames, capnames;
     node **bf; uint32_t nbf, capbf;
+    tok la; uint32_t la_from, la_i, la_line; int la_ok;
 } P;
 static void annexb(P *p, uint32_t from, const node *fn) {
     for (uint32_t i = from; i < p->nbf; i++) {
@@ -49,6 +50,26 @@ static int is_ws(uint32_t c) { return c == 9 || c == 11 || c == 12 || c == 32 ||
 static int is_lt(uint32_t c) { return c == 10 || c == 13 || c == 0x2028 || c == 0x2029; }
 static int hexv(uint32_t c) { return c >= '0' && c <= '9' ? (int)c - '0' : c >= 'a' && c <= 'f' ? (int)c - 'a' + 10 : c >= 'A' && c <= 'F' ? (int)c - 'A' + 10 : -1; }
 static jstr *perm(JS *J, jstr *s) { s = js_intern(J, s); s->h.flags |= SF_PERM; return s; }
+static jstr *slice_str(P *p, const uint16_t *b, uint32_t n) {
+    jstr *s = js_intern_find(p->J, b, n);
+    if (s) { s->h.flags |= SF_PERM; return s; }
+    return perm(p->J, js_str_new(p->J, b, n));
+}
+static const uint8_t ident_ascii[128] = {
+    ['$'] = 1, ['_'] = 1, ['0'] = 2, ['1'] = 2, ['2'] = 2, ['3'] = 2, ['4'] = 2, ['5'] = 2, ['6'] = 2, ['7'] = 2, ['8'] = 2, ['9'] = 2,
+    ['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1, ['f'] = 1, ['g'] = 1, ['h'] = 1, ['i'] = 1, ['j'] = 1, ['k'] = 1, ['l'] = 1, ['m'] = 1,
+    ['n'] = 1, ['o'] = 1, ['p'] = 1, ['q'] = 1, ['r'] = 1, ['s'] = 1, ['t'] = 1, ['u'] = 1, ['v'] = 1, ['w'] = 1, ['x'] = 1, ['y'] = 1, ['z'] = 1,
+    ['A'] = 1, ['B'] = 1, ['C'] = 1, ['D'] = 1, ['E'] = 1, ['F'] = 1, ['G'] = 1, ['H'] = 1, ['I'] = 1, ['J'] = 1, ['K'] = 1, ['L'] = 1, ['M'] = 1,
+    ['N'] = 1, ['O'] = 1, ['P'] = 1, ['Q'] = 1, ['R'] = 1, ['S'] = 1, ['T'] = 1, ['U'] = 1, ['V'] = 1, ['W'] = 1, ['X'] = 1, ['Y'] = 1, ['Z'] = 1 };
+static int is_keyword(const uint16_t *b, uint32_t o) {
+    if (o < 2 || o > 10 || b[0] < 'b' || b[0] > 'w') return 0;
+    for (int i = 0; keywords[i]; i++) {
+        const char *k = keywords[i]; if ((uint16_t)k[0] != b[0]) continue;
+        uint32_t j = 1; while (j < o && k[j] && (uint16_t)k[j] == b[j]) j++;
+        if (j == o && !k[j]) return 1;
+    }
+    return 0;
+}
 static jstr *atom(JS *J, const char *s) { return perm(J, js_str_ascii(J, s)); }
 
 static void skip(P *p) {
@@ -112,7 +133,12 @@ static void ub_put(ubuf *u, uint16_t c) {
     if (u->o >= u->cap) { uint32_t nc = u->cap * 2; uint16_t *nb = malloc((size_t)nc * 2); if (!nb) return; memcpy(nb, u->b, (size_t)u->o * 2); if (u->b != u->sb) free(u->b); u->b = nb; u->cap = nc; }
     u->b[u->o++] = c;
 }
-static jstr *ub_done(P *p, ubuf *u) { jstr *s = perm(p->J, js_str_new(p->J, u->b, u->o)); if (u->b != u->sb) free(u->b); return s; }
+static jstr *ub_done(P *p, ubuf *u) {
+    jstr *s = js_intern_find(p->J, u->b, u->o);
+    if (s) s->h.flags |= SF_PERM; else s = perm(p->J, js_str_new(p->J, u->b, u->o));
+    if (u->b != u->sb) free(u->b);
+    return s;
+}
 
 static void scan_templ(P *p) {
     tok *t = &p->t; ubuf cooked, raw; ub_init(&cooked); ub_init(&raw); int closed = 0;
@@ -135,11 +161,21 @@ static void scan_templ(P *p) {
     t->s = ub_done(p, &cooked); t->s2 = ub_done(p, &raw); t->end = p->i;
 }
 static void scan(P *p) {
-    JS *J = p->J; tok *t = &p->t;
+    tok *t = &p->t;
     skip(p);
     t->s = t->s2 = 0; t->num = 0; t->p[0] = 0; t->esc = t->oct = 0; t->line = p->line; t->pos = p->i;
     if (p->err || p->i >= p->n) { t->type = TK_EOF; t->end = p->i; return; }
     uint32_t c = p->c[p->i];
+    if (c < 128 && ident_ascii[c] == 1) {
+        uint32_t q = p->i + 1;
+        while (q < p->n && p->c[q] < 128 && ident_ascii[p->c[q]]) q++;
+        if (q == p->n || (p->c[q] < 128 && p->c[q] != '\\')) {
+            const uint16_t *b = p->c + p->i; uint32_t o = q - p->i;
+            t->type = is_keyword(b, o) ? TK_KEYWORD : TK_IDENT;
+            t->s = slice_str(p, b, o); p->i = q; t->end = q;
+            return;
+        }
+    }
     if (id_start(c) || c == '\\') {
         ubuf u; ub_init(&u); int esc = 0;
         while (p->i < p->n) {
@@ -151,9 +187,8 @@ static void scan(P *p) {
             else break;
         }
         uint32_t o = u.o; t->end = p->i;
-        int kw = 0;
-        if (!esc && o >= 2 && o < 15) { char k[16]; int ok = 1; for (uint32_t i = 0; i < o; i++) { if (u.b[i] > 127) { ok = 0; break; } k[i] = (char)u.b[i]; } k[o] = 0; if (ok) for (int i = 0; keywords[i]; i++) if (!strcmp(k, keywords[i])) { kw = 1; break; } }
-        t->s = ub_done(p, &u); t->esc = esc; t->type = kw ? TK_KEYWORD : TK_IDENT;
+        t->type = !esc && is_keyword(u.b, o) ? TK_KEYWORD : TK_IDENT;
+        t->s = ub_done(p, &u); t->esc = esc;
         return;
     }
     if ((c >= '0' && c <= '9') || (c == '.' && p->i + 1 < p->n && p->c[p->i + 1] >= '0' && p->c[p->i + 1] <= '9')) {
@@ -193,6 +228,9 @@ static void scan(P *p) {
         t->end = p->i; return;
     }
     if (c == '"' || c == '\'') {
+        uint32_t q = p->i + 1;
+        while (q < p->n && p->c[q] != c && p->c[q] != '\\' && p->c[q] != 10 && p->c[q] != 13) q++;
+        if (q < p->n && p->c[q] == c) { t->s = slice_str(p, p->c + p->i + 1, q - p->i - 1); t->type = TK_STR; p->i = q + 1; t->end = p->i; return; }
         ubuf u; ub_init(&u); p->i++; int closed = 0;
         while (p->i < p->n) {
             uint32_t d = p->c[p->i];
@@ -206,18 +244,32 @@ static void scan(P *p) {
         return;
     }
     if (c == '`') { p->i++; scan_templ(p); return; }
-    static const char *puncts[] = { ">>>=", "===", "!==", ">>>", "<<=", ">>=", "...", "**=", "&&=", "||=", "?\?=", "=>", "**", "??", "?.", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", 0 };
     t->type = TK_PUNCT;
-    for (int i = 0; puncts[i]; i++) {
-        size_t l = strlen(puncts[i]); int m = p->i + l <= p->n;
-        for (size_t k = 0; m && k < l; k++) if (p->c[p->i + k] != (uint8_t)puncts[i][k]) m = 0;
-        if (m && puncts[i][0] == '?' && puncts[i][1] == '.' && p->i + 2 < p->n && p->c[p->i + 2] >= '0' && p->c[p->i + 2] <= '9') m = 0;
-        if (m) { memcpy(t->p, puncts[i], l + 1); p->i += (uint32_t)l; t->end = p->i; return; }
+    uint32_t c1 = p->i + 1 < p->n ? p->c[p->i + 1] : 0, c2 = p->i + 2 < p->n ? p->c[p->i + 2] : 0, c3 = p->i + 3 < p->n ? p->c[p->i + 3] : 0;
+    int l = 0;
+    switch (c) {
+    case '>': l = c1 == '>' ? (c2 == '>' ? (c3 == '=' ? 4 : 3) : c2 == '=' ? 3 : 2) : c1 == '=' ? 2 : 0; break;
+    case '<': l = c1 == '<' ? (c2 == '=' ? 3 : 2) : c1 == '=' ? 2 : 0; break;
+    case '=': l = c1 == '=' ? (c2 == '=' ? 3 : 2) : c1 == '>' ? 2 : 0; break;
+    case '!': l = c1 == '=' ? (c2 == '=' ? 3 : 2) : 0; break;
+    case '.': l = c1 == '.' && c2 == '.' ? 3 : 0; break;
+    case '*': l = c1 == '*' ? (c2 == '=' ? 3 : 2) : c1 == '=' ? 2 : 0; break;
+    case '&': case '|': l = c1 == c ? (c2 == '=' ? 3 : 2) : c1 == '=' ? 2 : 0; break;
+    case '?': l = c1 == '?' ? (c2 == '=' ? 3 : 2) : c1 == '.' && !(c2 >= '0' && c2 <= '9') ? 2 : 0; break;
+    case '+': case '-': l = c1 == c || c1 == '=' ? 2 : 0; break;
+    case '/': case '%': case '^': l = c1 == '=' ? 2 : 0; break;
+    default: break;
     }
+    if (l) { for (int k = 0; k < l; k++) t->p[k] = (char)p->c[p->i + (uint32_t)k]; t->p[l] = 0; p->i += (uint32_t)l; t->end = p->i; return; }
     if (c < 128 && strchr("{}()[].;,<>+-*/%&|^!~?:=#", (int)c)) { t->p[0] = (char)c; t->p[1] = 0; p->i++; t->end = p->i; return; }
     syntax(p, "Unexpected character"); t->type = TK_EOF; t->end = p->i;
 }
-static void next(P *p) { p->prev = p->t; scan(p); if (p->strict && p->t.oct) syntax(p, "Octal literal in strict mode"); }
+static void next(P *p) {
+    p->prev = p->t;
+    if (p->la_ok && p->la_from == p->i && !p->err) { p->t = p->la; p->i = p->la_i; p->line = p->la_line; p->la_ok = 0; }
+    else scan(p);
+    if (p->strict && p->t.oct) syntax(p, "Octal literal in strict mode");
+}
 static int name_is(const jstr *s, const char *w) {
     size_t l = strlen(w);
     if (s->len != l) return 0;
@@ -260,7 +312,7 @@ static node *mk(P *p, int type) {
     n->type = (uint8_t)type; n->pos = p->t.pos; if (type == N_FUNC) n->src = p->src;
     return n;
 }
-static int is_p(P *p, const char *s) { return p->t.type == TK_PUNCT && !strcmp(p->t.p, s); }
+static int is_p(P *p, const char *s) { return p->t.type == TK_PUNCT && p->t.p[0] == s[0] && !strcmp(p->t.p, s); }
 static int is_k(P *p, const char *s) { return p->t.type == TK_KEYWORD && name_is(p->t.s, s); }
 static int is_id(P *p, const char *s) { return p->t.type == TK_IDENT && !p->t.esc && name_is(p->t.s, s); }
 static int accept_p(P *p, const char *s) { if (is_p(p, s)) { next(p); return 1; } return 0; }
@@ -271,8 +323,15 @@ static void semi(P *p) {
     if (is_p(p, "}") || p->t.type == TK_EOF || p->t.nl) return;
     syntax(p, "Syntax error: missing ;");
 }
-static tok peek(P *p) { P save = *p; char msg[sizeof p->J->errmsg]; memcpy(msg, p->J->errmsg, sizeof msg); next(p); tok t = p->t; int err = p->err; *p = save; if (err && !save.err) memcpy(p->J->errmsg, msg, sizeof msg); return t; }
-static int tok_is_p(const tok *t, const char *s) { return t->type == TK_PUNCT && !strcmp(t->p, s); }
+static tok peek(P *p) {
+    if (p->la_ok && p->la_from == p->i && !p->err) return p->la;
+    P save = *p; char msg[sizeof p->J->errmsg]; memcpy(msg, p->J->errmsg, sizeof msg);
+    next(p); tok t = p->t; int err = p->err; uint32_t i = p->i, line = p->line;
+    *p = save; if (err && !save.err) memcpy(p->J->errmsg, msg, sizeof msg);
+    if (!err) { p->la = t; p->la_from = save.i; p->la_i = i; p->la_line = line; p->la_ok = 1; }
+    return t;
+}
+static int tok_is_p(const tok *t, const char *s) { return t->type == TK_PUNCT && t->p[0] == s[0] && !strcmp(t->p, s); }
 
 static node *expr(P *p, int noin);
 static node *assign(P *p, int noin);
@@ -357,7 +416,7 @@ static node *binding_target(P *p) {
 }
 
 typedef struct { node *fn, *blk; int infunc, in_iter, in_switch, strict, async, gen; struct lbl *labels; uint32_t nbf; struct nent *names; uint32_t nnames, capnames; } fnsave;
-#define LAZY_MIN 100
+#define LAZY_MIN 30
 static fnsave enter_fn(P *p, node *f) {
     fnsave s = { p->fn, p->blk, p->infunc, p->in_iter, p->in_switch, p->strict, p->async, p->gen, p->labels, p->nbf, p->names, p->nnames, p->capnames };
     p->names = 0; p->nnames = p->capnames = 0;
@@ -412,14 +471,15 @@ static node *func_body(P *p, node *f) {
     return p->err ? 0 : f;
 }
 static void make_lazy(P *p, node *f, arena_pos m, uint32_t pos) {
-    if (p->err || p->module || f->end - pos <= LAZY_MIN) return;
-    arena_release(&p->J->ast, m);
+    if (p->err || f->end - pos <= LAZY_MIN) return;
+    arena_release(&p->J->ast, m); ((fnnode *)f)->mod = (uint32_t)(p->module != 0);
     f->b = f->d = f->lex = 0; f->flags |= FN_LAZY; f->c = (node *)(uintptr_t)pos;
 }
 int js_parse_lazy(JS *J, node *f) {
     P p; memset(&p, 0, sizeof p);
+    if (js_memory_short(J, 0)) return js_throw(J, -1, "out of memory");
     p.J = J; p.src = f->src; p.c = f->src->s; p.n = f->src->len; node *at = f->c; p.i = (uint32_t)(uintptr_t)at; p.line = 1; f->c = 0;
-    p.fn = f; p.blk = f; p.infunc = 1;
+    p.fn = f; p.blk = f; p.infunc = 1; p.module = (int)((fnnode *)f)->mod;
     p.strict = (f->flags & FN_STRICT) != 0; p.async = (f->flags & FN_ASYNC) != 0; p.gen = (f->flags & FN_GEN) != 0;
     p.t.type = TK_PUNCT; strcpy(p.t.p, "{");
     next(&p);
@@ -739,7 +799,9 @@ static int binop(P *p, int noin, int *prec) {
             {"<", OP_LT, 8}, {">", OP_GT, 8}, {"<=", OP_LE, 8}, {">=", OP_GE, 8},
             {"<<", OP_SHL, 9}, {">>", OP_SHR, 9}, {">>>", OP_USHR, 9}, {"+", OP_ADD, 10}, {"-", OP_SUB, 10},
             {"*", OP_MUL, 11}, {"/", OP_DIV, 11}, {"%", OP_MOD, 11}, {"**", OP_EXP, 12} };
-        for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (!strcmp(p->t.p, T[i].s)) { *prec = T[i].prec; return T[i].op; }
+        char c0 = p->t.p[0];
+        if (c0 == '(' || c0 == ')' || c0 == ',' || c0 == ';' || c0 == '.' || c0 == '[' || c0 == ']' || c0 == '{' || c0 == '}' || c0 == ':' || c0 == '=') { if (c0 != '=' || p->t.p[1] != '=') return 0; }
+        for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (T[i].s[0] == c0 && !strcmp(p->t.p, T[i].s)) { *prec = T[i].prec; return T[i].op; }
     } else if (p->t.type == TK_KEYWORD) {
         if (is_k(p, "instanceof")) { *prec = 8; return OP_INSTANCEOF; }
         if (!noin && is_k(p, "in")) { *prec = 8; return OP_IN; }
@@ -806,7 +868,8 @@ static node *assign_(P *p, int noin) {
     if (l->type == N_ARROWHEAD) { syntax(p, "Syntax error: => expected"); return 0; }
     static const struct { const char *s; int op; } T[] = { {"=", 0}, {"+=", OP_ADD}, {"-=", OP_SUB}, {"*=", OP_MUL}, {"/=", OP_DIV}, {"%=", OP_MOD},
         {"<<=", OP_SHL}, {">>=", OP_SHR}, {">>>=", OP_USHR}, {"&=", OP_AND}, {"|=", OP_OR}, {"^=", OP_XOR}, {"**=", OP_EXP}, {"&&=", OP_LAND}, {"||=", OP_LOR}, {"?\?=", OP_NULLISH} };
-    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (!strcmp(p->t.p, T[i].s)) {
+    size_t tl = strlen(p->t.p); if (!tl || p->t.p[tl - 1] != '=') return l;
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (T[i].s[0] == p->t.p[0] && !strcmp(p->t.p, T[i].s)) {
         if (!T[i].op && (l->type == N_ARRAY || l->type == N_OBJECT)) { l = to_pattern(p, l, 0); if (!l) return 0; }
         else if (!is_target(l) || strict_bad_target(p, l)) { syntax(p, "Invalid left-hand side in assignment"); return 0; }
         node *n = mk(p, N_ASSIGN); n->op = (uint8_t)T[i].op; n->a = l; next(p);
@@ -1183,6 +1246,7 @@ static node *stmt(P *p) {
 }
 
 static int parse(JS *J, const char *src, uint32_t len, node **out, int module) {
+    if (js_memory_short(J, (size_t)len * 10)) return js_throw(J, -1, "out of memory: script not loaded");
     jstr *s = js_utf16_from_utf8(J, src, len);
     if (!s) return js_throw(J, -1, "out of memory");
     s->h.flags |= SF_PERM;

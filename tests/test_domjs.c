@@ -462,7 +462,7 @@ static size_t t_load(const char *path, uint8_t *d, size_t cap) { FILE *f = fopen
 static void t_mse(void) {
     static uint8_t v[65536], v2[65536], a[65536]; size_t nv = t_load("tests/media/v.mp4", v, sizeof v), n2 = t_load("tests/media/v2.mp4", v2, sizeof v2), na = t_load("tests/media/a.mp4", a, sizeof a);
     CHECK(nv && n2 && na); mse *s = mse_new(); if (!s) return;
-    int vb = mse_add_buffer(s, "video/mp4; codecs=\"avc1.64000a\""), ab = mse_add_buffer(s, "audio/mp4; codecs=\"mp4a.40.2\""); CHECK(vb == 0 && ab == 1); CHECK(mse_add_buffer(s, "video/webm; codecs=\"vp9\"") < 0); CHECK(!mse_type_supported("video/mp4; codecs=\"av01.0.04M.08\"") && !mse_type_supported("audio/mp4; codecs=\"opus\"") && mse_type_supported("video/mp4; codecs=\"avc1.4D401E\"; width=640"));
+    int vb = mse_add_buffer(s, "video/mp4; codecs=\"avc1.64000a\""), ab = mse_add_buffer(s, "audio/mp4; codecs=\"mp4a.40.2\""); CHECK(vb == 0 && ab == 1); CHECK(mse_add_buffer(s, "video/webm; codecs=\"vp9\"") < 0); CHECK(!mse_type_supported("video/mp4; codecs=\"av01.0.04M.08\"") && !mse_type_supported("audio/mp4; codecs=\"opus\"") && mse_type_supported("video/mp4; codecs=\"avc1.4D401E\"; width=640")); CHECK(mse_type_supported("video/mp4; codecs=\"avc1.4D401F\"; width=1280; height=720; framerate=30; eotf=bt709") && !mse_type_supported("video/mp4; codecs=\"avc1.4D401F\"; framerate=60") && !mse_type_supported("video/mp4; codecs=\"avc1.640028\"; width=1920") && !mse_type_supported("video/mp4; codecs=\"avc1.4D401F\"; eotf=smpte2084"));
     double r[32]; CHECK(mse_buffered(s, -1, r, 16) == 0);
     for (size_t o = 0; o < nv; o += 100) CHECK(mse_append(s, vb, v + o, nv - o < 100 ? nv - o : 100) == 0);
     CHECK(mse_buffered(s, vb, r, 16) == 1 && r[0] < 0.01 && r[1] > 2.9 && r[1] < 3.1);
@@ -476,6 +476,16 @@ static void t_mse(void) {
     CHECK(mse_append(s, vb, v2, n2) == 0); CHECK(mse_buffered(s, vb, r, 16) == 1 && r[0] < 0.01); CHECK(media_frame(m, 0.2, 128, 96) != 0); CHECK(media_frame(m, 2.8, 128, 96) != 0);
     for (size_t o = 8; o < nv; o += 37) { uint8_t keep = v[o]; v[o] ^= 0xff; mse *x = mse_new(); int k = mse_add_buffer(x, "video/mp4"); mse_append(x, k, v, nv); media *mm = mse_media(x); media_frame(mm, 1, 32, 32); media_close(mm); mse_release(x); v[o] = keep; }
     mse_end(s, 1); CHECK(mse_media_ended(m)); media_close(m); mse_release(s);
+    static uint8_t v3[65536], want[128 * 96 * 4]; size_t n3 = t_load("tests/media/v3.mp4", v3, sizeof v3); CHECK(n3);
+    mse *ref = mse_new(); mse_add_buffer(ref, "video/mp4"); CHECK(mse_append(ref, 0, v3, n3) == 0); media *rm = mse_media(ref);
+    const uint8_t *px = media_frame(rm, 3.5, 128, 96); CHECK(px != 0); if (px) memcpy(want, px, sizeof want);
+    mse *q = mse_new(); mse_add_buffer(q, "video/mp4"); CHECK(mse_append(q, 0, v, nv) == 0); media *qm = mse_media(q);
+    CHECK(media_frame(qm, 0.1, 128, 96) != 0); CHECK(media_frame(qm, 0.5, 128, 96) != 0);
+    CHECK(mse_append(q, 0, v3, n3) == 0); CHECK(mse_buffered(q, 0, r, 16) == 1 && r[1] > 3.9);
+    for (double t = 0.6; t < 3.5; t += 0.1) media_frame(qm, t, 128, 96);
+    px = media_frame(qm, 3.5, 128, 96); CHECK(px && !memcmp(px, want, sizeof want));
+    media_info(qm, &w, &h, &dur, &hv, &ha); CHECK(w == 128 && h == 96);
+    media_close(qm); mse_release(q); media_close(rm); mse_release(ref);
 }
 static void t_post(void) {
     char tmpl[] = "/tmp/parallax-post-XXXXXX"; CHECK(mkdtemp(tmpl) != 0); char path[256];

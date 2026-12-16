@@ -2,6 +2,13 @@
 
 Order: first web standards, then performance, then YouTube. No WebRTC, WebGL or WebAssembly for now.
 
+## Web view
+- [ ] Try the Wii examples (static and module) on real hardware
+- [ ] `<select>` lists in the web view
+- [ ] Web view: video on the Wii, check redirect targets against the block list
+- [ ] User scripts in frames
+- [ ] Module: check the version of program and module before loading
+
 ## Web standards
 - [ ] Custom Elements (about 14 % of the web platform tests)
 - [ ] Shadow DOM (about 15 %)

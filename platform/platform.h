@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 void    *plat_alloc(size_t n);
+size_t   plat_mem_available(void);
 void     plat_free(void *p, size_t n);
 uint64_t plat_now_ms(void);
 void     plat_sleep_ms(unsigned ms);
@@ -25,7 +26,9 @@ int  plat_flag_get(const int *flag);
 void plat_flag_wait(const int *flag);
 #ifdef PLAT_NO_TLS
 #define PLAT_TL
+#ifndef PLAT_TL_SLOTS
 #define PLAT_TL_SLOTS 2
+#endif
 int plat_tl_slot(void);
 #else
 #define PLAT_TL _Thread_local

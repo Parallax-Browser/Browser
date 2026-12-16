@@ -25,7 +25,7 @@ typedef struct {
 } dom_attr;
 
 enum { DOM_F_HOVER = 1u << 8, DOM_F_ACTIVE = 1u << 9, DOM_F_FOCUS = 1u << 10, DOM_F_CHECKED = 1u << 11, DOM_F_DIRTY_VALUE = 1u << 12, DOM_F_VISITED = 1u << 13, DOM_F_SHADOW_HOST = 1u << 16, DOM_F_SHADOW_ROOT = 1u << 17 };
-enum { DOM_NS_SVG = 1u << 14, DOM_NS_MATHML = 1u << 15, DOM_NS_MASK = DOM_NS_SVG | DOM_NS_MATHML };
+enum { DOM_NS_SVG = 1u << 14, DOM_NS_MATHML = 1u << 15, DOM_NS_XML = 1u << 18, DOM_NS_MASK = DOM_NS_SVG | DOM_NS_MATHML | DOM_NS_XML };
 
 typedef struct {
     pool nodes;
@@ -40,6 +40,7 @@ typedef struct {
     void (*mutated)(void *ctx, int type, uint32_t target, uint32_t node, const char *attr);
     void *mutated_ctx;
     uint32_t version;
+    uint32_t lver;
 } dom_document;
 
 int dom_init(dom_document *d);

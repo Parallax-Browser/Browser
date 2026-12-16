@@ -16,15 +16,21 @@ static size_t skip_lit(const char *s, size_t i, size_t n) {
     if (s[i] == '\\') return i + 2 < n ? i + 2 : n;
     return i;
 }
+static const unsigned char special[256] = { ['/'] = 1, ['"'] = 1, ['\''] = 1, ['\\'] = 1, ['('] = 1, [')'] = 1, ['['] = 1, [']'] = 1, ['{'] = 1, ['}'] = 1, [';'] = 1 };
+static size_t plain(const char *s, size_t i, size_t n) {
+    while (i + 4 <= n && !(special[(unsigned char)s[i]] | special[(unsigned char)s[i + 1]] | special[(unsigned char)s[i + 2]] | special[(unsigned char)s[i + 3]])) i += 4;
+    while (i < n && !special[(unsigned char)s[i]]) i++;
+    return i;
+}
 static size_t scan(const char *s, size_t i, size_t n) {
     int d = 0;
-    while (i < n) { size_t j = skip_lit(s, i, n); if (j != i) { i = j; continue; }
+    while ((i = plain(s, i, n)) < n) { size_t j = skip_lit(s, i, n); if (j != i) { i = j; continue; }
         char c = s[i]; if (c == '(' || c == '[') d++; else if ((c == ')' || c == ']') && d) d--; else if (!d && (c == '{' || c == ';' || c == '}')) return i; i++; }
     return n;
 }
 static size_t block_end(const char *s, size_t i, size_t n) {
     int d = 0;
-    while (i < n) { size_t j = skip_lit(s, i, n); if (j != i) { i = j; continue; } if (s[i] == '{') d++; else if (s[i] == '}' && !--d) return i; i++; }
+    while ((i = plain(s, i, n)) < n) { size_t j = skip_lit(s, i, n); if (j != i) { i = j; continue; } if (s[i] == '{') d++; else if (s[i] == '}' && !--d) return i; i++; }
     return n;
 }
 static size_t skip_ws(const char *s, size_t i, size_t n) {

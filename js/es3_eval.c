@@ -19,12 +19,13 @@ static int call_script(JS *J, jobj *fo, jv self, jv nt, int argc, jv *argv, jv *
 static int make_closure(JS *J, node *f, jv *out);
 static int eval_class(JS *J, node *c, jstr *infer);
 static int module_load(JS *J, const char *spec, const char *base, struct js_module **out);
+static char *utf8_dup(const jstr *s) { size_t cap = (size_t)s->len * 3 + 1; char *b = malloc(cap); if (!b) return 0; uint32_t n = js_str_to_utf8(s, b, (uint32_t)cap - 1); b[n < cap - 1 ? n : cap - 1] = 0; return b; }
 static int super_call(JS *J, int argc, jv *argv, jv *out);
 
 #define JIT_HOT 64
 #define TOP (J->sp[-1])
 #define TICK(J) ((J)->ops_limit && (++(J)->ops > (J)->ops_limit || (!((J)->ops & 2047) && (J)->breathe && (J)->breathe(J))))
-static int halt(JS *J) { J->halted = 1; return js_throw(J, 1, "Script halted: operation limit exceeded"); }
+static int halt(JS *J) { int low = J->no_memory; J->halted = 1; J->no_memory = 0; return js_throw(J, 1, low ? "Script halted: out of memory" : "Script halted: operation limit exceeded"); }
 #define NEED(k) do { if (J->sp + (k) >= J->stack_end) return js_throw(J, 1, "Maximum call stack size exceeded"); } while (0)
 #define PUSH(v) (*J->sp++ = (v))
 #define OOM() js_throw(J, -1, "out of memory")
@@ -356,6 +357,7 @@ static int init_fields(JS *J, jobj *ctor, jv obj) {
 static int bind_params(JS *J, jobj *act, node *f, int argc, jv *args) {
     int i = 0;
     if (f->flags & FN_SIMPLE) {
+        if (!act->np && !(f->flags & FN_DUPNAMES)) { for (node *p = f->a; p; p = p->next, i++) if (js_add_fresh(J, act, p->s, i < argc ? args[i] : JV_UNDEF, PF_DONTDEL)) return 1; return 0; }
         for (node *p = f->a; p; p = p->next, i++) if (js_define(J, act, p->s, i < argc ? args[i] : JV_UNDEF, PF_DONTDEL)) return 1;
         return 0;
     }
@@ -1137,12 +1139,12 @@ static int ev_(JS *J, node *n) {
         if (ev(J, n->a)) return 1;
         jstr *spec; if (js_to_string(J, TOP, &spec)) return 1; TOP = jv_fromstr(spec);
         jobj *p = js_promise_new(J); if (!p) return OOM(); PUSH(jv_fromobj(p));
-        char sb[2048]; uint32_t l = js_str_to_utf8(spec, sb, sizeof sb - 1); sb[l < sizeof sb - 1 ? l : sizeof sb - 1] = 0;
-        char bb[2048] = ""; prop *pp; jobj *h; lookup(J, atom(J, "*url*"), &pp, &h);
-        if (pp && jv_isstr(pp->val)) { uint32_t bl = js_str_to_utf8(jv_str(pp->val), bb, sizeof bb - 1); bb[bl < sizeof bb - 1 ? bl : sizeof bb - 1] = 0; }
+        char *sb = utf8_dup(spec), *bb = 0; prop *pp; jobj *h; lookup(J, atom(J, "*url*"), &pp, &h);
+        if (pp && jv_isstr(pp->val)) bb = utf8_dup(jv_str(pp->val));
         struct js_module *m = 0;
         jobj *sc = J->scope, *fe = J->fenv; int st = J->strict;
-        int e = module_load(J, sb, bb[0] ? bb : 0, &m);
+        int e = sb ? module_load(J, sb, bb && bb[0] ? bb : 0, &m) : OOM();
+        free(sb); free(bb);
         J->scope = sc; J->fenv = fe; J->strict = st;
         if (e && J->halted) return 1;
         js_promise_settle(J, p, e, e ? J->exc : jv_fromobj(m->ns));
@@ -1472,7 +1474,7 @@ static int exec_(JS *J, node *n, lset *ls) {
 }
 
 static void reset_state(JS *J) {
-    J->scope = J->global; J->fenv = 0; J->co = 0; J->ctxs = 0; J->this_v = jv_fromobj(J->global); J->depth = 0; J->edepth = 0; J->sp = J->stack; J->label = 0;
+    J->scope = J->global; J->fenv = 0; J->co = 0; J->ctxs = 0; J->this_v = jv_fromobj(J->global); J->depth = 0; J->edepth = 0; J->joining = 0; J->sp = J->stack; J->label = 0;
     J->ops = 0; J->halted = 0; J->strict = J->parse_strict = 0; J->shorting = J->returning = 0;
     set_cs_limit(J);
 }
@@ -1505,6 +1507,7 @@ void js_run_jobs(JS *J) {
         if (++guard > 200000) break;
     }
     if (J->job_head * 2 >= J->jobs->alen) { J->jobs->ecount = 0; J->jobs->alen = 0; J->job_head = 0; }
+    if (!J->halted) { js_promise_flush_unhandled(J); if (J->job_head * 2 < J->jobs->alen) js_run_jobs(J); }
 }
 void js_enqueue_job(JS *J, jv fn, jv arg) {
     if (!J->jobs) return;
@@ -1611,15 +1614,15 @@ static void pattern_names(JS *J, struct js_module *m, node *t) {
     case N_OBJPAT: for (node *e = t->a; e; e = e->next) pattern_names(J, m, e->type == N_REST ? e : e->b); break;
     }
 }
-static const char *utf8_of(jstr *s, char *b, size_t cap) { uint32_t n = js_str_to_utf8(s, b, (uint32_t)cap - 1); b[n < cap - 1 ? n : cap - 1] = 0; return b; }
 static int link_import(JS *J, struct js_module *m, node *st) {
-    char sb[2048]; struct js_module *dep = 0;
-    if (module_load(J, utf8_of(st->s, sb, sizeof sb), m->url, &dep)) return 1;
+    struct js_module *dep = 0; char *sb = utf8_dup(st->s); if (!sb) return OOM();
+    int le = module_load(J, sb, m->url, &dep); free(sb); if (le) return 1;
+    char spec[256]; kname(st->s, spec, sizeof spec);
     if (st->type == N_IMPORT) {
         for (node *sp = st->a; sp; sp = sp->next) {
             if (sp->s->len == 1 && sp->s->s[0] == '*') { if (js_define(J, m->env, sp->s2, jv_fromobj(dep->ns), PF_CONST | PF_DONTDEL)) return 1; continue; }
             prop *p = js_find_own(dep->ns, sp->s);
-            if (!p) { char nm[96]; kname(sp->s, nm, sizeof nm); return js_throw(J, 3, "The requested module '%s' does not provide an export named '%s'", sb, nm); }
+            if (!p) { char nm[96]; kname(sp->s, nm, sizeof nm); return js_throw(J, 3, "The requested module '%s' does not provide an export named '%s'", spec, nm); }
             if (js_define(J, m->env, sp->s2, p->val, PF_ACCESSOR | PF_DONTDEL)) return 1;
         }
     } else {
@@ -1630,7 +1633,7 @@ static int link_import(JS *J, struct js_module *m, node *st) {
         for (node *sp = st->b; sp; sp = sp->next) {
             if (sp->s->len == 1 && sp->s->s[0] == '*') { if (js_define(J, m->ns, sp->s2, jv_fromobj(dep->ns), PF_DONTDEL)) return 1; continue; }
             prop *p = js_find_own(dep->ns, sp->s);
-            if (!p) { char nm[96]; kname(sp->s, nm, sizeof nm); return js_throw(J, 3, "The requested module '%s' does not provide an export named '%s'", sb, nm); }
+            if (!p) { char nm[96]; kname(sp->s, nm, sizeof nm); return js_throw(J, 3, "The requested module '%s' does not provide an export named '%s'", spec, nm); }
             if (js_define(J, m->ns, sp->s2, p->val, p->flags)) return 1;
         }
     }

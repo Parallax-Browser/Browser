@@ -21,6 +21,7 @@ enum { FN_DECL = 1, FN_ARGS = 4, FN_STRICT = 8, FN_ARROW = 16, FN_GEN = 32, FN_A
        FN_CLOSES = 16384 ,
        FN_LAZY = 32768    };
 void js_free_index(JS *J, jobj *o);
+int js_add_fresh(JS *J, jobj *o, jstr *key, jv v, uint8_t flags);
 enum { PP_GET = 1, PP_SET = 2, PP_COMPUTED = 4, PP_SPREAD = 8, PP_METHOD = 16, PP_SHORT = 32, PP_PROTO = 64 };
 enum { CM_STATIC = 1, CM_GET = 2, CM_SET = 4, CM_FIELD = 8, CM_COMPUTED = 16, CM_BLOCK = 32 };
 enum { MF_COMPUTED = 1, MF_OPT = 2 };
@@ -36,8 +37,9 @@ typedef struct node {
     uint32_t pos, end, n;
 } node;
 struct bcfn;
-typedef struct { node n; struct bcfn *bc; uint32_t state; } fnnode;
+typedef struct { node n; struct bcfn *bc; uint32_t state; uint32_t mod; } fnnode;
 int js_parse_lazy(JS *J, node *f);
+void js_promise_flush_unhandled(JS *J);
 struct jre *js_re_compile(JS *J, const uint16_t *src, uint32_t len, int icase, int multiline, int dotall, int sticky, int uni, char *err, size_t errcap);
 uint32_t js_re_nnames(const struct jre *re);
 const uint16_t *js_re_name(const struct jre *re, uint32_t i, uint32_t *len, uint32_t *group);
@@ -82,6 +84,7 @@ js_math_fn js_math_direct(const jobj *f, int *nargs);
 void js_jit_free(JS *J);
 jv *js_ident_slot(JS *J, jstr *name, int write);
 jv js_new_u8clamped(JS *J, uint32_t n, uint8_t **data);
+jv js_new_u8(JS *J, uint32_t n, uint8_t **data);
 uint8_t *js_typed_bytes(jv v, uint32_t *n);
 void js_init_bigint(JS *J);
 jstr *js_big_intern(JS *J, const uint16_t *limbs, uint32_t n, int neg);

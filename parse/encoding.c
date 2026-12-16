@@ -44,26 +44,26 @@ int enc_utf8_decode(const uint8_t *b, uint32_t len, strbuf *out) {
     if (!b || !out) return 0;
     uint32_t i = 0;
     if (len >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf) i = 3;
+    strbuf_reserve(out, len - i);
+    uint32_t run = i;
     while (i < len) {
         uint32_t cp, n, min;
         uint8_t c = b[i];
-        if (c < 0x80) { cp = c; n = 1; min = 0; }
-        else if (c >= 0xc2 && c <= 0xdf) { cp = c & 0x1f; n = 2; min = 0x80; }
+        if (c < 0x80) { i++; continue; }
+        if (c >= 0xc2 && c <= 0xdf) { cp = c & 0x1f; n = 2; min = 0x80; }
         else if (c >= 0xe0 && c <= 0xef) { cp = c & 0x0f; n = 3; min = 0x800; }
         else if (c >= 0xf0 && c <= 0xf4) { cp = c & 0x07; n = 4; min = 0x10000; }
-        else { append_utf8(out, 0xfffd); i++; continue; }
-        if ((uint64_t)i + n > len) { append_utf8(out, 0xfffd); i++; continue; }
-        int valid = 1;
-        for (uint32_t k = 1; k < n; k++) {
+        else n = 0;
+        int valid = n && (uint64_t)i + n <= len;
+        for (uint32_t k = 1; valid && k < n; k++) {
             if ((b[i + k] & 0xc0) != 0x80) valid = 0;
             cp = (cp << 6) | (b[i + k] & 0x3f);
         }
-        if (!valid || cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-            append_utf8(out, 0xfffd); i++;
-        } else {
-            append_utf8(out, cp); i += n;
-        }
+        if (valid && cp >= min && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) { i += n; continue; }
+        if (i > run) strbuf_append(out, b + run, i - run);
+        append_utf8(out, 0xfffd); i++; run = i;
     }
+    if (len > run) strbuf_append(out, b + run, len - run);
     return 1;
 }
 

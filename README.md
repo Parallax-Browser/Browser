@@ -13,7 +13,7 @@
 ## What it is
 
 Parallax has its own HTML parser, CSS engine, layout, renderer and JavaScript engine. It is built for machines with
-little memory and a slow processor, down to the Nintendo Wii. The desktop browser is a single binary of about 3 MB.
+little memory and a slow processor, down to the Nintendo Wii and Wii U. The desktop browser is a single binary of about 3 MB.
 
 | Area | Included |
 |---|---|
@@ -54,7 +54,47 @@ Copy `build/wii/parallax.dol` to `apps/parallax/boot.dol` on the SD card and sta
 | 2 | Keyboard |
 | HOME | Quit |
 
-Settings are kept in `sd:/parallax/settings.txt`.
+Settings are kept in `parallax/settings.txt` on the SD card, or on a USB drive when no SD card is there.
+
+## Nintendo Wii U
+
+You need devkitPPC and [wut](https://github.com/devkitPro/wut) (the build looks for it in `~/wiiu-sdk`; see `Makefile.wiiu`).
+
+    export DEVKITPRO=/opt/devkitpro
+    make -f Makefile.wiiu build/wiiu/parallax.rpx
+
+Copy the `.rpx` to the SD card and start it from the Homebrew Launcher (in Cemu: load it as a game).
+
+- The page is shown on the GamePad and is operated by touch: tap to click, drag to scroll. Settings has a "Mirror to TV" switch.
+- Video and sound: H.264 is decoded by the console's hardware decoder, with a software fallback (miniav). This works for the
+  full-screen film view and for videos inside pages, including MSE players. Audio goes through AX.
+- The JavaScript loop JIT is used when the app is allowed to use the codegen area; otherwise it stays off.
+- HTTPS uses the bundled mbedTLS, like on the Wii, with the CA certificates built into the binary.
+- Settings are kept in `parallax/settings.txt` on the SD card.
+
+| GamePad | Action |
+|---|---|
+| Touch | Point, click and scroll |
+| B | Back or close (also closes the film view) |
+| X | Menu |
+| Y | Address bar |
+| + | Keyboard |
+| - | Statistics |
+| D-pad up/down | Scroll |
+| D-pad left/right, L, R | One page up or down |
+| A (film view) | Pause or play; left/right skip 10 seconds |
+| HOME | Quit |
+
+## Android (arm64)
+
+`android/build.sh` builds `build/android/parallax.apk` with the Android SDK and NDK only (no Gradle).
+
+## Use it in your own program
+
+Parallax can be embedded as a web view, on the Wii and on the desktop, as a static library, a shared library or
+a module the program loads from the SD card. The page and the program can talk to each other. The program can
+also block addresses, run its own user scripts in pages and switch CORS off.
+See [docs/webview.md](docs/webview.md); `examples/` has a program for Linux and one for the Wii.
 
 ## Testing
 
@@ -86,14 +126,16 @@ Settings are kept in `sd:/parallax/settings.txt`.
 
 ## Layout of the source
 
-`platform/` `core/` `parse/` `dom/` `style/` `layout/` `paint/` `codec/` `media/` `net/` `js/` `web/` `embed/`
+`include/` (public headers) `platform/` `core/` `parse/` `dom/` `style/` `layout/` `paint/` `codec/` `media/` `net/` `js/` `web/` `embed/`
 (engine), `tools/` (programs and generators), `tests/`, `third_party/`, `docs/`.
 
 ## Third-party code
 
 | Part | License |
 |---|---|
-| [mbedTLS](https://github.com/Mbed-TLS/mbedtls) (Wii build; the desktop build uses the system library) | Apache-2.0 or GPL-2.0-or-later |
+| [mbedTLS](https://github.com/Mbed-TLS/mbedtls) (Wii and Wii U builds; the desktop build uses the system library) | Apache-2.0 or GPL-2.0-or-later |
 | [miniav](https://github.com/athenedevelop/miniav) (MP4, H.264, AAC) | CC0 |
 | [PDMP3](https://github.com/technosaurus/PDMP3) (MP3) | Public domain |
 | Glyph outlines derived from the Liberation fonts | [SIL OFL 1.1](docs/licenses/OFL-liberation.txt) |
+
+

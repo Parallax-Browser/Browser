@@ -8,7 +8,8 @@ typedef int32_t lu;
 #define LEN_MAX (1 << 23)
 static inline lu len_clamp64(int64_t v) { return v > LEN_MAX ? LEN_MAX : v < -LEN_MAX ? -LEN_MAX : (lu)v; }
 #define LU_ONE 64
-#define PX(x) ((lu)((x) * 64))
+extern float cs_zoom;
+#define PX(x) ((lu)((x) * 64 * cs_zoom))
 
 enum { D_NONE, D_BLOCK, D_INLINE, D_LIST_ITEM, D_RUN_IN, D_INLINE_BLOCK, D_TABLE, D_INLINE_TABLE, D_TABLE_ROW_GROUP,
        D_TABLE_HEADER_GROUP, D_TABLE_FOOTER_GROUP, D_TABLE_ROW, D_TABLE_COLUMN_GROUP, D_TABLE_COLUMN, D_TABLE_CELL, D_TABLE_CAPTION, D_FLEX, D_INLINE_FLEX, D_GRID, D_INLINE_GRID, D_FLOW_ROOT, D_CONTENTS };
@@ -35,6 +36,7 @@ enum { BGR_REPEAT, BGR_REPEAT_X, BGR_REPEAT_Y, BGR_NO_REPEAT };
 enum { CUR_AUTO, CUR_DEFAULT, CUR_POINTER, CUR_TEXT, CUR_WAIT, CUR_CROSSHAIR, CUR_MOVE, CUR_HELP };
 typedef struct { lu v; int32_t t; lu add; } clen;
 typedef struct { void *slots; uint32_t cap, n; strbuf keys; } cs_map;
+typedef struct { char *url; uint16_t weight; uint8_t family; } cs_face;
 
 typedef struct cstyle {
     uint8_t display, position, floatp, clear, visibility, overflow, white_space, text_align, text_decoration, text_transform;
@@ -63,7 +65,7 @@ typedef struct cstyle {
     uint32_t deco_color;
     lu deco_thick, ul_offset, outline_offset;
     clen obj_x, obj_y;
-    uint8_t deco_style, _pad2[3];
+    uint8_t deco_style, web_face, _pad2[2];
     uint8_t pointer_none, appearance_none;
     uint32_t anim_name;
     uint16_t anim_dur, anim_delay, anim_iter, trans_dur, trans_delay;
@@ -74,9 +76,9 @@ typedef struct { uint16_t prop; uint8_t important, kind; int32_t a, b; } cdecl_t
 typedef struct { uint32_t sel, decl, ndecl, order, spec; uint8_t origin, pseudo, media_ok, ncomp, layer, hostkind; uint32_t scope; uint8_t need[4]; } crule;
 typedef struct { uint32_t tag, tag_atom, id, cls, attr, nattr, ncls, lang; uint16_t pseudo_cls; uint8_t comb; uint32_t ps, nps; } scomp;
 int cs_property_support(const char *name);
-enum { SP_TAG = 1, SP_ID, SP_CLASS, SP_ATTR, SP_PSEUDO, SP_NTH, SP_ONLY, SP_ROOT, SP_EMPTY, SP_CHECKED, SP_DISABLED, SP_ENABLED, SP_NEVER, SP_IS, SP_HAS, SP_SCOPE, SP_FOCUS_WITHIN, SP_PLACEHOLDER_SHOWN, SP_VALID, SP_INVALID, SP_INRANGE, SP_OUTRANGE, SP_REQUIRED, SP_OPTIONAL, SP_READONLY, SP_READWRITE, SP_DEFINED, SP_POPOVER, SP_OPEN, SP_ANYLINK, SP_HOST, SP_SLOTTED };
+enum { SP_TAG = 1, SP_ID, SP_CLASS, SP_ATTR, SP_PSEUDO, SP_NTH, SP_ONLY, SP_ROOT, SP_EMPTY, SP_CHECKED, SP_DISABLED, SP_ENABLED, SP_NEVER, SP_IS, SP_HAS, SP_SCOPE, SP_FOCUS_WITHIN, SP_PLACEHOLDER_SHOWN, SP_VALID, SP_INVALID, SP_INRANGE, SP_OUTRANGE, SP_REQUIRED, SP_OPTIONAL, SP_READONLY, SP_READWRITE, SP_DEFINED, SP_POPOVER, SP_OPEN, SP_ANYLINK, SP_HOST, SP_SLOTTED, SP_HEADING };
 typedef struct { uint8_t kind, neg, op, flags; uint32_t name, val; int32_t a, b; } spseudo;
-typedef struct { uint32_t name, val, op, atom; } sattr;
+typedef struct { uint32_t name, val, op, atom, flag; } sattr;
 enum { ORIGIN_UA = 0, ORIGIN_HINT = 1, ORIGIN_AUTHOR = 2 };
 enum { PE_NONE, PE_BEFORE, PE_AFTER, PE_FIRST_LINE, PE_FIRST_LETTER };
 enum { PC_FIRST_CHILD = 1, PC_LINK = 2, PC_VISITED = 4, PC_HOVER = 8, PC_ACTIVE = 16, PC_FOCUS = 32, PC_LANG = 64 };
@@ -93,6 +95,7 @@ typedef struct {
     vec vlayers, vents, exps, xdecls; strbuf varpool; cs_map layermap, expmap;
     lu root_font;
     strbuf extra;
+    uint32_t *intern, interncap, ninterned;
     uint32_t order, extra_mark;
     int quirks;
     vec pe_rules, pecand;
@@ -105,6 +108,9 @@ typedef struct {
     uint32_t body_el;
     int quirks_ua;
     uint8_t has_first_pe;
+    uint32_t sib_n; int sib_has;
+    cs_face *faces; int nfaces;
+    cs_map alias_h, alias_r;
 } cs_set;
 
 typedef int (*cs_import_fn)(void *ctx, const char *url, uint32_t media_mask);
@@ -113,6 +119,8 @@ enum { MEDIA_SCREEN = 1, MEDIA_PRINT = 2, MEDIA_ALL = 255 };
 void cs_init(cs_set *s);
 void cs_free(cs_set *s);
 void cs_mark_parsed(cs_set *s);
+uint32_t cs_scope_share(cs_set *s, uint32_t root, uint64_t content_hash);
+uint32_t cs_canon_scope(const cs_set *s, uint32_t root);
 void cs_reset_computed(cs_set *s);
 int cs_parse(cs_set *s, const char *src, uint32_t len, int origin, uint32_t media_mask, cs_import_fn import, void *ctx, int depth);
 int cs_parse_declarations(cs_set *s, const char *src, uint32_t len, vec *out);
@@ -130,6 +138,7 @@ void cs_styles_free(cs_set *s);
 uint32_t cs_root_style(cs_set *s);
 int cs_style_document(cs_set *s, dom_document *d, int js_enabled);
 int cs_style_subtree(cs_set *s, dom_document *d, uint32_t root, int js_enabled);
+int cs_has_sibling_rules(cs_set *s);
 int cs_restyle_element(cs_set *s, dom_document *d, uint32_t node, int js_enabled);
 uint32_t cs_node_style(const cs_set *s, uint32_t node);
 void cs_set_node_style(cs_set *s, uint32_t node, uint32_t style);

@@ -32,23 +32,31 @@ static int token_at(const char *s, uint32_t i, const char **tok, size_t *len) {
 static const char *class_of(jsctx *X, uint32_t n) { const char *c = dom_get_attribute(X->d, n, "class"); return c ? c : ""; }
 static int has_token(const char *s, const char *t) { const char *a; size_t l, tl = strlen(t); for (uint32_t i = 0; token_at(s, i, &a, &l); i++) if (l == tl && !memcmp(a, t, l)) return 1; return 0; }
 static void rewrite(jsctx *X, uint32_t n, const char *drop, const char *add) {
-    strbuf o; strbuf_init(&o, MEM_JS); const char *s = class_of(X, n), *a; size_t l; int placed = 0;
+    strbuf o; strbuf_init(&o, MEM_JS); const char *s = class_of(X, n), *a; size_t l; int placed = 0, had = dom_get_attribute(X->d, n, "class") != 0;
+    size_t dl = drop ? strlen(drop) : 0, al = add ? strlen(add) : 0;
     for (uint32_t i = 0; token_at(s, i, &a, &l); i++) {
-        const char *put = a; size_t pl = l;
-        if (drop && l == strlen(drop) && !memcmp(a, drop, l)) { if (!add || placed || has_token(s, add)) continue; put = add; pl = strlen(add); placed = 1; }
-        if (o.len) strbuf_append(&o, " ", 1); strbuf_append(&o, put, (uint32_t)pl);
+        int isd = drop && l == dl && !memcmp(a, drop, l), isa = drop && add && l == al && !memcmp(a, add, l);
+        if (isd || isa) { if (!placed && add) { placed = 1; if (!has_token(strbuf_cstr(&o), add)) { if (o.len) strbuf_append(&o, " ", 1); strbuf_append(&o, add, (uint32_t)al); } } continue; }
+        char *t = malloc(l + 1); if (!t) continue; memcpy(t, a, l); t[l] = 0;
+        if (!has_token(strbuf_cstr(&o), t)) { if (o.len) strbuf_append(&o, " ", 1); strbuf_append(&o, a, (uint32_t)l); }
+        free(t);
     }
-    if (!drop && add && !has_token(s, add)) { if (o.len) strbuf_append(&o, " ", 1); strbuf_append_cstr(&o, add); }
-    jsx_set_attr(X, n, "class", strbuf_cstr(&o)); strbuf_free(&o);
+    if (!drop && add && !has_token(strbuf_cstr(&o), add)) { if (o.len) strbuf_append(&o, " ", 1); strbuf_append_cstr(&o, add); }
+    if (had || o.len) jsx_set_attr(X, n, "class", strbuf_cstr(&o));
+    strbuf_free(&o);
 }
-static int token_ok(JS *J, const char *t) { if (!*t) return js_throw(J, 1, "SYNTAX_ERR: empty token"); for (; *t; t++) if (is_space(*t)) return js_throw(J, 1, "INVALID_CHARACTER_ERR"); return 0; }
+static int token_empty(JS *J, const char *t) { return *t ? 0 : jsx_err_dom(J, "SYNTAX_ERR"); }
+static int token_ws(JS *J, const char *t) { for (; *t; t++) if (is_space(*t)) return jsx_err_dom(J, "INVALID_CHARACTER_ERR"); return 0; }
+static int token_ok(JS *J, const char *t) { if (!*t) return jsx_err_dom(J, "SYNTAX_ERR"); for (; *t; t++) if (is_space(*t)) return jsx_err_dom(J, "INVALID_CHARACTER_ERR"); return 0; }
 static const jhost h_tokens;
 static uint32_t tokens_node(jv self) { return jv_isobj(self) && jv_obj(self)->host == &h_tokens ? (uint32_t)(uintptr_t)jv_obj(self)->hdata : 0; }
 #define SELFT uint32_t n = tokens_node(self); if (!n) return js_throw(J, 4, "Illegal invocation")
 M(t_contains) { BEGIN; SELFT; STR(s, ARG(0)); *ret = jv_bool(has_token(class_of(X, n), s)); free(s); return 0; }
 static int t_modify(JS *J, jv self, int argc, jv *argv, int add) {
     jsctx *X = J->user; SELFT;
-    for (int i = 0; i < argc; i++) { STR(s, argv[i]); if (token_ok(J, s)) { free(s); return 1; } if (add) rewrite(X, n, 0, s); else rewrite(X, n, s, 0); free(s); }
+    for (int pass = 0; pass < 2; pass++) for (int i = 0; i < argc; i++) { STR(s, argv[i]); int bad = pass ? token_ws(J, s) : token_empty(J, s); free(s); if (bad) return 1; }
+    if (!argc) rewrite(X, n, 0, 0);
+    for (int i = 0; i < argc; i++) { STR(s, argv[i]); if (add) rewrite(X, n, 0, s); else rewrite(X, n, s, 0); free(s); }
     return 0;
 }
 M(t_add) { (void)ret; return t_modify(J, self, argc, argv, 1); }
@@ -57,7 +65,7 @@ M(t_toggle) { BEGIN; SELFT; STR(s, ARG(0)); if (token_ok(J, s)) { free(s); retur
     int has = has_token(class_of(X, n), s), want = argc > 1 ? js_to_boolean(argv[1]) : !has;
     if (want && !has) rewrite(X, n, 0, s); else if (!want && has) rewrite(X, n, s, 0); free(s); *ret = jv_bool(want); return 0; }
 M(t_replace) { BEGIN; SELFT; STR(a, ARG(0)); char *b = jsx_tostr(X, ARG(1), 0); if (!b) { free(a); return 1; }
-    if (token_ok(J, a) || token_ok(J, b)) { free(a); free(b); return 1; }
+    if (token_empty(J, a) || token_empty(J, b) || token_ws(J, a) || token_ws(J, b)) { free(a); free(b); return 1; }
     int has = has_token(class_of(X, n), a); if (has) rewrite(X, n, a, b); free(a); free(b); *ret = jv_bool(has); return 0; }
 M(t_item) { BEGIN; SELFT; double d = 0; if (js_to_number(J, ARG(0), &d)) return 1; const char *a; size_t l; *ret = JV_NULL;
     if (d >= 0 && d < 1e6 && token_at(class_of(X, n), (uint32_t)d, &a, &l)) { strbuf o; strbuf_init(&o, MEM_JS); strbuf_append(&o, a, (uint32_t)l); *ret = jvs(X, strbuf_cstr(&o)); strbuf_free(&o); } return 0; }
@@ -95,13 +103,21 @@ static const jhost h_dataset = { data_get, data_put, data_has, data_del, "DOMStr
 static jv host_for(jsctx *X, jobj *proto, const jhost *h, uint32_t n) {
     jobj *o = js_obj_new(X->J, proto, C_HOST); if (!o) return JV_UNDEF; o->host = h; o->hdata = (void *)(uintptr_t)n; return jv_fromobj(o);
 }
-jv jsx_classlist(jsctx *X, uint32_t n) { return host_for(X, X->proto_tokens, &h_tokens, n); }
-jv jsx_dataset(jsctx *X, uint32_t n) { return host_for(X, X->J->objproto, &h_dataset, n); }
+static jv host_cached(jsctx *X, jobj *proto, const jhost *h, uint32_t n, const char *key) {
+    jobj *w = jsx_wrap(X, n); if (!w) return host_for(X, proto, h, n);
+    jstr *k = js_intern_cstr(X->J, key); jv v;
+    if (k && !js_get(X->J, w, k, &v) && jv_isobj(v) && jv_obj(v)->host == h) return v;
+    v = host_for(X, proto, h, n);
+    if (k && jv_isobj(v)) js_define(X->J, w, k, v, PF_DONTENUM);
+    return v;
+}
+jv jsx_classlist(jsctx *X, uint32_t n) { return host_cached(X, X->proto_tokens, &h_tokens, n, "\001classList"); }
+jv jsx_dataset(jsctx *X, uint32_t n) { return host_cached(X, X->J->objproto, &h_dataset, n, "\001dataset"); }
 
 static int match_common(JS *J, jv self, int argc, jv *argv, jv *ret, int walk) {
     jsctx *X = J->user; SELFN; STR(s, ARG(0)); uint32_t found = 0;
     int ok = cs_closest(X->d, s, (uint32_t)strlen(s), n, walk, &found); free(s);
-    if (!ok) return js_throw(J, 1, "SYNTAX_ERR");
+    if (!ok) return jsx_err_dom(J, "SYNTAX_ERR");
     if (walk) *ret = found ? jv_fromobj(jsx_wrap(X, found)) : JV_NULL; else *ret = jv_bool(found != 0);
     return 0;
 }
@@ -145,7 +161,7 @@ M(m_insertAdjacentHTML) { BEGIN; SELFN; STR(pos, ARG(0)); char *html = jsx_tostr
     free(html); return ok && can ? 0 : js_throw(J, 1, ok ? "NO_MODIFICATION_ALLOWED_ERR" : "SYNTAX_ERR"); }
 static int adjacent_node(JS *J, jsctx *X, uint32_t n, jv where, uint32_t c) {
     STR(pos, where); uint32_t p = 0, ref = 0; int ok, can = adjacent(X, n, pos, &p, &ref, &ok); free(pos);
-    if (!ok) return js_throw(J, 1, "SYNTAX_ERR");
+    if (!ok) return jsx_err_dom(J, "SYNTAX_ERR");
     if (can && c) { if (jsx_insert_node(X, p, c, ref)) return 1; page_mark_dirty(X->pg); }
     return 0;
 }
@@ -208,6 +224,9 @@ static void fire_window(jsctx *X, jobj *e) {
 void jsx_fire_popstate(jsctx *X, const char *json) {
     jobj *e = jsx_make_event(X, "popstate", 1, 0); if (!e) return; jv *sp0 = X->J->sp; js_push(X->J, jv_fromobj(e));
     js_define_cstr(X->J, e, "state", parse_state(X, json), 0); fire_window(X, e); X->J->sp = sp0;
+}
+void jsx_fire_resize(jsctx *X) {
+    jobj *e = jsx_make_event(X, "resize", 0, 0); if (!e) return; jv *sp0 = X->J->sp; js_push(X->J, jv_fromobj(e)); fire_window(X, e); X->J->sp = sp0;
 }
 void jsx_fire_hashchange(jsctx *X, const char *old_url, const char *new_url) {
     jobj *e = jsx_make_event(X, "hashchange", 0, 0); if (!e) return; jv *sp0 = X->J->sp; js_push(X->J, jv_fromobj(e));

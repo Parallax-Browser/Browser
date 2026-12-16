@@ -19,6 +19,7 @@
 #include <ucontext.h>
 #include <sys/random.h>
 
+size_t plat_mem_available(void) { struct mallinfo m = mallinfo(); return (size_t)SYS_GetArena1Size() + (size_t)SYS_GetArena2Size() + (size_t)m.fordblks; }
 void *plat_alloc(size_t n) { void *p = memalign(32, n ? n : 1); if (p) memset(p, 0, n); return p; }
 void plat_free(void *p, size_t n) { (void)n; free(p); }
 uint64_t plat_now_ms(void) { return ticks_to_millisecs(gettime()); }

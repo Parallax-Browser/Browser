@@ -3,6 +3,7 @@
 #include "../third_party/miniav/include/maac.h"
 #include "../third_party/miniav/include/mmp4.h"
 #include <stdlib.h>
+#include "../platform/platform.h"
 #include <string.h>
 #include <strings.h>
 
@@ -16,6 +17,20 @@ int pdmp3_frame_opaque(void *h, const unsigned char *frame, unsigned len, short 
 #define MAX_PIXELS (4096 * 2304)
 
 #include "native_int.h"
+#if defined(__WIIU__) || defined(__ANDROID_PORT__)
+#include "../third_party/miniav/wiiu/hwdec.h"
+#define HW_OPEN(n, e, es) ((n)->hw_off ? 0 : (void *)whd_open(e, es, (n)->w, (n)->h))
+#define HW_CLOSE(n) whd_close((whd *)(n)->hw)
+#define HW_FEED(n, b, sz, nl, sy) whd_feed((whd *)(n)->hw, b, sz, nl, sy)
+#define HW_NEXT(n, f) whd_next((whd *)(n)->hw, f)
+#define HW_FLUSH(n) whd_flush((whd *)(n)->hw)
+#else
+#define HW_OPEN(n, e, es) ((void)(n), (void)(e), (void)(es), (void *)0)
+#define HW_CLOSE(n) ((void)(n))
+#define HW_FEED(n, b, sz, nl, sy) (-1)
+#define HW_NEXT(n, f) 0
+#define HW_FLUSH(n) ((void)(n))
+#endif
 
 static int src_read(native *n, uint64_t off, void *dst, size_t len) {
     uint8_t *d = dst;
@@ -31,11 +46,14 @@ static int grow(uint8_t **b, uint32_t *cap, uint32_t need) {
 
 static int cmp_double(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 static int video_reset(native *n) {
-    m264_free(n->vdec); n->vdec = m264_new();
+    m264_free(n->vdec); n->vdec = 0; if (n->hw) HW_CLOSE(n); n->hw = 0;
     n->pending = n->drained = 0; n->nalpos = n->nallen = 0;
     const uint8_t *e = n->vt->extra; size_t es = n->vt->extra_size;
-    if (n->frag) { n->vcur = n->vsample < n->vt->n ? n->vcfg[n->vsample] : 0; e = n->cfgs[n->vcur].extra; es = n->cfgs[n->vcur].extra_size; n->vtrk.nal_len = n->cfgs[n->vcur].nal_len; }
-    if (!n->vdec || es < 7) return 0;
+    if (n->frag) { n->vcur = n->vsample < n->vt->n ? n->vcfg[n->vsample] : 0; e = n->cfgs[n->vcur].extra; es = n->cfgs[n->vcur].extra_size; n->vtrk.nal_len = n->cfgs[n->vcur].nal_len; n->w = n->cfgs[n->vcur].width; n->h = n->cfgs[n->vcur].height; }
+    if (es < 7) return 0;
+    if ((n->hw = HW_OPEN(n, e, es)) != 0) return 1;
+    n->vdec = m264_new();
+    if (!n->vdec) return 0;
     const uint8_t *end = e + es, *p = e + 5;
     for (int set = 0; set < 2; set++) {
         if (p >= end) return 0; int count = *p++; if (!set) count &= 31;
@@ -74,7 +92,7 @@ static int mp4_open_native(native *n) {
         double first = n->pts[0]; for (size_t i = 0; i < t->n; i++) n->pts[i] -= first;
         n->duration = n->pts[t->n - 1] + (t->n > 1 ? n->pts[t->n - 1] / (double)(t->n - 1) : 0.04);
         const mmp4_sample *s = &t->s[0]; if (s->size > MAX_SAMPLE || !grow(&n->vbuf, &n->vcap, s->size) || !src_read(n, s->off, n->vbuf, s->size)) return 0;
-        for (size_t p = 0; p + (size_t)t->nal_len <= s->size;) {
+        for (size_t p = 0; n->vdec && p + (size_t)t->nal_len <= s->size;) {
             size_t l = 0; for (int i = 0; i < t->nal_len; i++) l = l << 8 | n->vbuf[p + i]; p += (size_t)t->nal_len; if (l > s->size - p) break;
             m264_frame f; int r = m264_decode_nal(n->vdec, n->vbuf + p, l, &f); if (r == M264_UNSUPPORTED) return 0; p += l;
         }
@@ -86,11 +104,18 @@ static int mp4_open_native(native *n) {
     }
     return 1;
 }
+static size_t video_rank(const native *n, size_t sample) {
+    const mmp4_track *tr = n->vt; double first = n->frag ? 0 : (double)tr->s[0].cts / tr->timescale;
+    double at = (double)tr->s[sample].cts / tr->timescale - first; size_t rank = 0;
+    while (rank < tr->n && n->pts[rank] < at - 1e-6) rank++;
+    return rank;
+}
 static int video_next(native *n, m264_frame *f) {
     const mmp4_track *t = n->vt;
     for (;;) {
-        if (n->pending) { if (m264_next_frame(n->vdec, f) == M264_FRAME) return 1; n->pending = 0; }
-        if (n->nalpos + (size_t)t->nal_len <= n->nallen) {
+        if (n->hw) { if (HW_NEXT(n, f)) return 1; }
+        else if (n->pending) { if (m264_next_frame(n->vdec, f) == M264_FRAME) return 1; n->pending = 0; }
+        if (!n->hw && n->nalpos + (size_t)t->nal_len <= n->nallen) {
             size_t l = 0; for (int i = 0; i < t->nal_len; i++) l = l << 8 | n->vbuf[n->nalpos + i]; n->nalpos += (size_t)t->nal_len;
             if (l > n->nallen - n->nalpos) { n->nalpos = n->nallen; continue; }
             int r = m264_decode_nal(n->vdec, n->vbuf + n->nalpos, l, f); n->nalpos += l;
@@ -99,13 +124,24 @@ static int video_next(native *n, m264_frame *f) {
         }
         if (n->vsample < t->n) {
             if (n->frag && n->vcfg[n->vsample] != n->vcur) {
+                if (n->hw) { HW_FLUSH(n); if (HW_NEXT(n, f)) return 1; }
+                else if (m264_flush(n->vdec, f) == M264_FRAME) return 1;
                 if (!video_reset(n)) return 0;
             }
             const mmp4_sample *s = &t->s[n->vsample++];
             if (s->size > MAX_SAMPLE || !grow(&n->vbuf, &n->vcap, s->size) || !src_read(n, s->off, n->vbuf, s->size)) return 0;
+            if (n->hw) {
+                if (HW_FEED(n, n->vbuf, s->size, t->nal_len, s->sync) < 0) {
+                    size_t b = n->vsample - 1; while (b > 0 && !t->s[b].sync) b--;
+                    n->hw_off = 1; n->vsample = b; if (!video_reset(n)) return 0;
+                    n->vout = video_rank(n, b);
+                }
+                continue;
+            }
             n->nalpos = 0; n->nallen = s->size; continue;
         }
         if (n->frag && !n->ended) return 0;
+        if (n->hw) { HW_FLUSH(n); if (HW_NEXT(n, f)) return 1; n->drained = 1; return 0; }
         if (m264_flush(n->vdec, f) == M264_FRAME) return 1;
         n->drained = 1; return 0;
     }
@@ -117,26 +153,41 @@ static int keep_picture(native *n, const m264_frame *f) {
     uint8_t *d = n->yuv;
     for (int y = 0; y < f->height; y++, d += f->width) memcpy(d, f->plane[0] + (size_t)y * f->stride[0], (size_t)f->width);
     for (int p = 1; p < 3; p++) for (int y = 0; y < ch; y++, d += cw) memcpy(d, f->plane[p] + (size_t)y * f->stride[p], (size_t)cw);
-    int matrix = -1, full = 0; m264_get_color_info(n->vdec, &matrix, &full);
+    int matrix = -1, full = 0; if (n->vdec) m264_get_color_info(n->vdec, &matrix, &full);
     n->matrix = matrix == M264_MATRIX_BT709 || (matrix == M264_MATRIX_UNSPECIFIED && f->height >= 720); n->full = full == 1;
     n->dirty = 1; return 1;
 }
-static uint8_t clip8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define PIX(r, g, b) ((uint32_t)(r) << 24 | (uint32_t)(g) << 16 | (uint32_t)(b) << 8 | 255u)
+#else
+#define PIX(r, g, b) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | 255u << 24)
+#endif
 static void to_rgba(native *n, int w, int h) {
-    int cw = (n->yw + 1) / 2, ch = (n->yh + 1) / 2;
-    const uint8_t *Y = n->yuv, *U = Y + (size_t)n->yw * n->yh, *V = U + (size_t)cw * ch;
+    int cw = (n->yw + 1) / 2;
+    const uint8_t *Y = n->yuv, *U = Y + (size_t)n->yw * n->yh, *V = U + (size_t)cw * ((n->yh + 1) / 2);
     int yk = n->full ? 256 : 298, yo = n->full ? 0 : 16;
     int rv = n->matrix ? (n->full ? 403 : 459) : (n->full ? 359 : 409), gu = n->matrix ? (n->full ? 48 : 55) : (n->full ? 88 : 100);
     int gv = n->matrix ? (n->full ? 120 : 136) : (n->full ? 183 : 208), bu = n->matrix ? (n->full ? 475 : 541) : (n->full ? 454 : 516);
     uint32_t xstep = (uint32_t)(((uint64_t)n->yw << 16) / (unsigned)w), ystep = (uint32_t)(((uint64_t)n->yh << 16) / (unsigned)h);
+    if (n->xmap_w != w || n->xmap_src != n->yw) {
+        uint32_t *m = realloc(n->xmap, (size_t)w * sizeof *m); if (!m) return;
+        n->xmap = m; n->xmap_w = w; n->xmap_src = n->yw;
+        uint32_t fx = xstep / 2;
+        for (int x = 0; x < w; x++, fx += xstep) { uint32_t sx = fx >> 16; if (sx >= (uint32_t)n->yw) sx = (uint32_t)n->yw - 1; m[x] = sx; }
+    }
+    int32_t ty[256], trv[256], tgu[256], tgv[256], tbu[256]; uint8_t clip[1024];
+    for (int i = 0; i < 256; i++) { ty[i] = (i - yo) * yk + 128 + (384 << 8); trv[i] = rv * (i - 128); tgu[i] = -gu * (i - 128); tgv[i] = -gv * (i - 128); tbu[i] = bu * (i - 128); }
+    for (int i = 0; i < 1024; i++) clip[i] = (uint8_t)(i < 384 ? 0 : i > 384 + 255 ? 255 : i - 384);
+    const uint32_t *xm = n->xmap; uint32_t last_sy = UINT32_MAX;
     for (int y = 0; y < h; y++) {
         uint32_t sy = (uint32_t)(((uint64_t)y * ystep + ystep / 2) >> 16); if (sy >= (uint32_t)n->yh) sy = (uint32_t)n->yh - 1;
+        uint32_t *d = (uint32_t *)(void *)(n->rgba + (size_t)y * w * 4);
+        if (sy == last_sy) { memcpy(d, d - w, (size_t)w * 4); continue; }
+        last_sy = sy;
         const uint8_t *ly = Y + (size_t)sy * n->yw, *lu = U + (size_t)(sy / 2) * cw, *lv = V + (size_t)(sy / 2) * cw;
-        uint8_t *d = n->rgba + (size_t)y * w * 4; uint32_t fx = xstep / 2;
-        for (int x = 0; x < w; x++, fx += xstep, d += 4) {
-            uint32_t sx = fx >> 16; if (sx >= (uint32_t)n->yw) sx = (uint32_t)n->yw - 1;
-            int c = (ly[sx] - yo) * yk + 128, u = lu[sx / 2] - 128, v = lv[sx / 2] - 128;
-            d[0] = clip8((c + rv * v) >> 8); d[1] = clip8((c - gu * u - gv * v) >> 8); d[2] = clip8((c + bu * u) >> 8); d[3] = 255;
+        for (int x = 0; x < w; x++) {
+            uint32_t sx = xm[x], cx = sx >> 1; int u = lu[cx], v = lv[cx]; int32_t c = ty[ly[sx]];
+            d[x] = PIX(clip[(c + trv[v]) >> 8], clip[(c + tgu[u] + tgv[v]) >> 8], clip[(c + tbu[u]) >> 8]);
         }
     }
 }
@@ -150,11 +201,13 @@ static void video_seek(native *n, double t, int back) {
 }
 static const uint8_t *nv_frame(media *m, double t, int w, int h) {
     native *n = (native *)m; n->last_t = t;
-    if (!n->vt || !n->vt->n || !n->vdec || w <= 0 || h <= 0 || (long)w * h > MAX_PIXELS) return 0;
+    if (!n->vt || !n->vt->n || !(n->vdec || n->hw) || w <= 0 || h <= 0 || (long)w * h > MAX_PIXELS) return 0;
     if (n->have_shown && t < n->pts[n->shown] - 0.001) video_seek(n, t, 1);
-    else if (n->have_shown ? t > n->pts[n->shown] + 3 : n->vout < n->vt->n && t > n->pts[n->vout] + 3) video_seek(n, t, 0);
+    else if (n->have_shown ? t > n->pts[n->shown] + 1 : n->vout < n->vt->n && t > n->pts[n->vout] + 1) video_seek(n, t, 0);
+    uint64_t began = plat_now_ms();
     for (int i = 0; i < 600 && !n->drained && n->vout < n->vt->n; i++) {
         if (n->have_shown && n->pts[n->vout] > t + 0.001) break;
+        if (n->have_shown && i > 0 && plat_now_ms() - began > 30) break;
         m264_frame f; if (!video_next(n, &f)) break;
         size_t k = n->vout++;
         if (n->vout < n->vt->n && n->pts[n->vout] <= t + 0.001) continue;
@@ -249,8 +302,8 @@ static void nv_info(const media *m, int *w, int *h, double *duration, int *has_v
 }
 static void nv_close(media *m) {
     native *n = (native *)m; if (!n) return;
-    m264_free(n->vdec); maac_free(n->adec); free(n->mp3); mmp4_close(&n->mp4);
-    free(n->moov); free(n->vbuf); free(n->abuf); free(n->pts); free(n->yuv); free(n->rgba); free(n);
+    m264_free(n->vdec); if (n->hw) HW_CLOSE(n); maac_free(n->adec); free(n->mp3); mmp4_close(&n->mp4);
+    free(n->moov); free(n->vbuf); free(n->abuf); free(n->pts); free(n->yuv); free(n->rgba); free(n->xmap); free(n);
 }
 static const media_ops native_ops = { nv_close, nv_info, nv_frame, nv_audio, nv_seek, nv_pos };
 void native_prepare(native *n) { n->base.ops = &native_ops; }

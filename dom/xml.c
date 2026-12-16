@@ -33,9 +33,9 @@ uint32_t xml_parse(dom_document *d, const char *s, size_t n) {
         if (s + 1 < end && (s[1] == '?' || s[1] == '!')) { const char *e = memchr(s, '>', (size_t)(end - s)); if (!e) return 0; s = e + 1; continue; }
         int closing = s + 1 < end && s[1] == '/'; s += closing ? 2 : 1;
         char nm[128]; size_t k = 0; while (s < end && !name_end(*s)) { if (k + 1 < sizeof nm) nm[k++] = *s; s++; } nm[k] = 0; if (!k) return 0;
-        if (closing) { if (cur == root || strcasecmp(nm, dom_node_name(d, cur))) return 0; cur = dom_parent(d, cur); depth--; const char *e = memchr(s, '>', (size_t)(end - s)); if (!e) return 0; s = e + 1; continue; }
+        if (closing) { if (cur == root || strcmp(nm, dom_node_name(d, cur))) return 0; cur = dom_parent(d, cur); depth--; const char *e = memchr(s, '>', (size_t)(end - s)); if (!e) return 0; s = e + 1; continue; }
         if (++elements > 20000 || depth > 200) return 0;
-        uint32_t el = dom_create_element(d, nm); if (!el) return 0; dom_append(d, cur, el);
+        uint32_t el = dom_create_element_ns(d, nm, DOM_NS_XML); if (!el) return 0; dom_append(d, cur, el);
         for (;;) {
             while (s < end && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) s++;
             if (s >= end) return 0;

@@ -25,7 +25,7 @@ enum { SF_INTERN = 1, SF_PERM = 2, SF_SYMBOL = 4, SF_BIG = 8, SF_BIGNEG = 16, SF
 typedef struct jstr { gch h; uint32_t len, hash; struct jstr *inext; uint16_t s[1]; } jstr;
 
 enum { PF_RO = 1, PF_DONTENUM = 2, PF_DONTDEL = 4, PF_ACCESSOR = 8, PF_CONST = 16 };
-enum { OF_NOEXT = 1, OF_SLOW = 2, OF_LENRO = 4 };
+enum { OF_NOEXT = 1, OF_SLOW = 2, OF_LENRO = 4, OF_BUILTIN = 8 };
 typedef struct { jstr *key; jv val; uint8_t flags; } prop;
 
 enum { C_OBJECT, C_ARRAY, C_FUNCTION, C_ERROR, C_BOOLEAN, C_NUMBER, C_STRING, C_DATE, C_REGEXP, C_ARGUMENTS, C_ACT, C_MATH, C_HOST, C_ACC, C_JSON,
@@ -64,7 +64,7 @@ typedef struct JS {
     jobj *objproto, *funcproto, *arrproto, *strproto, *numproto, *boolproto, *dateproto, *regproto, *errproto;
     jobj *errproto_t[6];
     jobj *ctor_array, *ctor_regexp;
-    jv *stack, *sp, *stack_end;
+    jv *stack, *sp, *stack_end, *main_stack; size_t main_stack_len;
     jv exc, retval, compl_v; jstr *label;
     jv this_v;
     jstr **itab; uint32_t icount, icap;
@@ -72,7 +72,7 @@ typedef struct JS {
     int (*breathe)(struct JS *J);
     int (*named)(struct JS *J, jstr *name, jv *out);
     int dynscope;
-    int constructing; int depth; int host_halt; int edepth; int gc_stress; uint64_t ops, ops_limit; int halted;
+    int constructing; int depth; void *joining; int host_halt; int no_memory; size_t mem_next; int edepth; int gc_stress; uint64_t ops, ops_limit; int halted;
     char errmsg[160]; uint32_t errline;
     jobj *fenv;
     struct coro *co;
@@ -87,6 +87,7 @@ typedef struct JS {
     int (*load_module)(struct JS *J, const char *spec, const char *base, char **src, uint32_t *len, char **url);
     struct js_module *modules;
     void (*error_hook)(struct JS *J, const char *what);
+    void (*unhandled_hook)(struct JS *J, jv promise, jv reason);
     jstr *privates;
     jstr *a_length, *a_prototype, *a_constructor, *a_arguments, *a_callee, *a_name, *a_message, *a_toString,
          *a_valueOf, *a_index, *a_input, *a_lastIndex, *a_empty, *a_undefined, *a_null, *a_true, *a_false, *a_NaN,
@@ -113,6 +114,7 @@ jstr *js_str_utf8(JS *J, const char *s, uint32_t n);
 int js_get_bytes(JS *J, jv v, const uint8_t **p, size_t *n);
 jstr *js_intern_cstr(JS *J, const char *s);
 size_t js_heap_bytes(const JS *J);
+size_t js_ast_bytes(const JS *J);
 int   js_run_module(JS *J, const char *src, uint32_t len, const char *url);
 void  js_run_jobs(JS *J);
 
@@ -131,6 +133,7 @@ static inline int jv_isnum(jv v) { return JV_TAGOF(v) == JT_NUM; }
 jstr *js_str_new(JS *J, const uint16_t *s, uint32_t len);
 jstr *js_str_ascii(JS *J, const char *s);
 jstr *js_intern(JS *J, jstr *s);
+jstr *js_intern_find(JS *J, const uint16_t *s, uint32_t len);
 jstr *js_str_concat(JS *J, jstr *a, jstr *b);
 int   js_str_index(const jstr *s, uint32_t *out);
 jstr *js_str_from_index(JS *J, uint32_t i);
@@ -188,6 +191,7 @@ int   js_exec_program(JS *J, struct node *prog, jv *out);
 int   js_eval_string(JS *J, jstr *src, jv *out, int direct);
 int   js_function_from_strings(JS *J, jstr *params, jstr *body, jv *out);
 void  js_gc_safepoint(JS *J);
+int   js_memory_short(JS *J, size_t need);
 jstr *js_utf16_from_utf8(JS *J, const char *s, uint32_t n);
 uint32_t js_str_to_utf8(const jstr *s, char *buf, uint32_t cap);
 #endif

@@ -42,10 +42,17 @@ static void load(JS *J, const struct js_ctx *c) {
     J->returning = c->returning; J->shorting = c->shorting; J->label = c->label; J->retval = c->retval; J->compl_v = c->compl_v; J->this_v = c->this_v; J->cs_limit = c->cs_limit; J->co = c->co;
 }
 
+#ifdef __linux__
+static jv *co_values_alloc(void) { void *m = mmap(0, CO_VALUES * sizeof(jv), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); return m == MAP_FAILED ? 0 : m; }
+static void co_values_free(jv *v) { munmap(v, CO_VALUES * sizeof(jv)); }
+#else
+static jv *co_values_alloc(void) { return mem_region(MEM_JS, CO_VALUES * sizeof(jv)); }
+static void co_values_free(jv *v) { mem_region_free(MEM_JS, v, CO_VALUES * sizeof(jv)); }
+#endif
 coro *co_new(JS *J, jobj *scope, jobj *fenv, node *f) {
     coro *co = calloc(1, sizeof *co); if (!co) return 0;
     co->J = J; co->f = f;
-    jv *vs = mem_region(MEM_JS, CO_VALUES * sizeof(jv)); if (!vs) { free(co); return 0; }
+    jv *vs = co_values_alloc(); if (!vs) { free(co); return 0; }
     co->own.stack = co->own.sp = vs; co->own.stack_end = vs + CO_VALUES - 64;
     co->own.scope = scope; co->own.fenv = fenv; co->own.strict = J->strict; co->own.this_v = J->this_v;
     co->own.retval = co->own.compl_v = co->own.exc = JV_UNDEF; co->own.co = co; co->transfer = JV_UNDEF;
@@ -54,7 +61,7 @@ coro *co_new(JS *J, jobj *scope, jobj *fenv, node *f) {
 }
 static void co_release(coro *co) {
     if (co->cstack) { munmap(co->cstack, co->cslen); co->cstack = 0; }
-    if (co->own.stack) { mem_region_free(MEM_JS, co->own.stack, CO_VALUES * sizeof(jv)); co->own.stack = co->own.sp = co->own.stack_end = 0; }
+    if (co->own.stack) { co_values_free(co->own.stack); co->own.stack = co->own.sp = co->own.stack_end = 0; }
 }
 void co_free(coro *co) { if (!co) return; co_release(co); free(co); }
 int co_done(const coro *co) { return co->done; }

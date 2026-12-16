@@ -15,7 +15,7 @@ typedef struct { size_t cap; uint32_t *dur; int64_t next_dts; } trackx;
 typedef struct {
     uint8_t *data; size_t len, cap; uint64_t base;
     uint64_t parsed;
-    native *n; struct mse_cfg cfg[MSE_CFGS]; int ncfg;
+    native *n; struct mse_cfg cfg[MSE_CFGS]; int ncfg, vnew;
     trex tx[4]; int ntx; uint32_t vscale, ascale; int vid, aid;
     trackx v, a;
 } sbuf;
@@ -62,7 +62,7 @@ static int init_segment(sbuf *b, const uint8_t *moov, size_t len) {
         int c = v->width > 0 && v->height > 0 && v->width <= 4096 && (long)v->width * v->height <= 4096 * 2304 && v->nal_len >= 1 ? new_cfg(b, v) : -1;
         if (c < 0) ok = 0;
         else { b->vscale = v->timescale; int first = !n->vt; if (first) { n->vtrk = *v; n->vtrk.s = 0; n->vtrk.n = 0; n->vt = &n->vtrk; n->w = v->width; n->h = v->height; }
-            n->vcur = c; b->v.next_dts = -1; if (first && !native_video_setup(n)) ok = 0; n->vcur = c; }
+            b->vnew = c; b->v.next_dts = -1; if (first && !native_video_setup(n)) ok = 0; }
     }
     if (a) {
         int c = new_cfg(b, a);
@@ -81,7 +81,7 @@ static int frag_push(frag *f, const mmp4_sample *s, uint32_t dur) {
 }
 static int merge(sbuf *b, int video, const frag *f) {
     native *n = b->n; mmp4_track *t = video ? &n->vtrk : &n->atrk; trackx *x = video ? &b->v : &b->a; uint8_t **cfg = video ? &n->vcfg : &n->acfg;
-    int c = video ? n->vcur : t->sample_rate;
+    int c = video ? b->vnew : t->sample_rate;
     if (!f->n) return 1;
     int64_t from = f->s[0].dts, to = f->s[f->n - 1].dts + f->dur[f->n - 1];
     size_t a = 0; while (a < t->n && t->s[a].dts < from) a++;
@@ -189,7 +189,13 @@ void mse_release(mse *s) {
 }
 static void s_close(media *m) { mse_release((mse *)m); }
 
-int mse_type_supported(const char *mime) { return (!strncasecmp(mime, "video/mp4", 9) || !strncasecmp(mime, "audio/mp4", 9)) && native_can_play(mime); }
+static int within(const char *mime, const char *name, double limit) {
+    const char *p = strstr(mime, name); return !p || strtod(p + strlen(name), 0) <= limit;
+}
+int mse_type_supported(const char *mime) {
+    const char *eotf = strstr(mime, "eotf=");
+    if (!within(mime, "width=", 1280) || !within(mime, "height=", 720) || !within(mime, "framerate=", 30) || (eotf && strncmp(eotf + 5, "bt709", 5))) return 0;
+    return (!strncasecmp(mime, "video/mp4", 9) || !strncasecmp(mime, "audio/mp4", 9)) && native_can_play(mime); }
 int mse_add_buffer(mse *s, const char *mime) {
     if (s->nbuf >= MSE_BUFFERS || !mse_type_supported(mime)) return -1;
     sbuf *b = calloc(1, sizeof *b); native *n = b ? calloc(1, sizeof *n) : 0; if (!n) { free(b); return -1; }
@@ -228,8 +234,10 @@ static void drop(sbuf *b, int video, double from, double to) {
     if (z <= a) return;
     memmove(t->s + a, t->s + z, (t->n - z) * sizeof *t->s); memmove(dur + a, dur + z, (t->n - z) * sizeof *dur); memmove(cfg + a, cfg + z, t->n - z);
     size_t gone = z - a; t->n -= gone;
-    size_t *next = video ? &n->vsample : &n->asample; if (*next >= z) *next -= gone; else if (*next > a) *next = a;
-    if (video) reorder(n, 1);
+    size_t *next = video ? &n->vsample : &n->asample; size_t was = *next; if (*next >= z) *next -= gone; else if (*next > a) *next = a;
+    if (!video) return;
+    if (was >= z && n->vout >= z && (!n->have_shown || n->shown >= z)) { n->vout -= gone; if (n->have_shown) n->shown -= gone; reorder(n, 0); }
+    else reorder(n, !(was <= a && n->vout <= a));
 }
 void mse_remove(mse *s, int k, double from, double to) { if (k < 0 || k >= s->nbuf || !(to > from)) return; drop(s->b[k], 1, from, to); drop(s->b[k], 0, from, to); compact(s->b[k]); }
 void mse_end(mse *s, int ended) { s->ended = ended; for (int i = 0; i < s->nbuf; i++) s->b[i]->n->ended = ended; }

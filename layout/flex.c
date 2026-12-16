@@ -267,9 +267,9 @@ static int track_size(tparse *t, const char **pp, uint8_t *kind, int32_t *val) {
     if (!strncasecmp(end, "fr", 2)) { *kind = TK_FR; *val = (int32_t)(v * 64); end += 2; }
     else if (*end == '%') { *kind = TK_PCT; *val = (int32_t)(v * 64); end++; }
     else {
-        double f = 1; if (!strncasecmp(end, "px", 2)) end += 2; else if (!strncasecmp(end, "rem", 3)) { f = t->cx.rem; end += 3; } else if (!strncasecmp(end, "em", 2)) { f = t->cx.fs; end += 2; }
-        else if (!strncasecmp(end, "vw", 2)) { f = t->cx.vw / 100.0; end += 2; } else if (!strncasecmp(end, "vh", 2)) { f = t->cx.vh / 100.0; end += 2; } else if (!strncasecmp(end, "ch", 2)) { f = t->cx.fs / 2; end += 2; }
-        else if (!strncasecmp(end, "pt", 2)) { f = 4.0 / 3; end += 2; }
+        double f = 1; if (!strncasecmp(end, "px", 2)) { f = cs_zoom; end += 2; } else if (!strncasecmp(end, "rem", 3)) { f = t->cx.rem; end += 3; } else if (!strncasecmp(end, "em", 2)) { f = t->cx.fs; end += 2; }
+        else if (!strncasecmp(end, "vw", 2)) { f = t->cx.vw / 100.0 * cs_zoom; end += 2; } else if (!strncasecmp(end, "vh", 2)) { f = t->cx.vh / 100.0 * cs_zoom; end += 2; } else if (!strncasecmp(end, "ch", 2)) { f = t->cx.fs / 2; end += 2; }
+        else if (!strncasecmp(end, "pt", 2)) { f = 4.0 / 3 * cs_zoom; end += 2; }
         double px = v * f; if (px > 1e6) px = 1e6; if (px < 0) px = 0; *kind = TK_PX; *val = (int32_t)(px * 64);
     }
     *pp = end; return 1;

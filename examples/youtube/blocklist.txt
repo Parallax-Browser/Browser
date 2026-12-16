@@ -1,0 +1,9 @@
+*://*.doubleclick.net/*
+*://*.googlesyndication.com/*
+*://*.googleadservices.com/*
+*://*.google-analytics.com/*
+*://*.youtube.com/pagead/*
+*://*.youtube.com/ptracking*
+*://*.youtube.com/api/stats/ads*
+*://*.youtube.com/youtubei/v1/log_event*
+*://*.youtube.com/get_midroll_*

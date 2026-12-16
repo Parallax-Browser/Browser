@@ -7,13 +7,17 @@ static void sse(as *a, uint8_t prefix, uint8_t op, int reg, int rm) {
     byte(a, prefix); if (reg > 7 || rm > 7) byte(a, (uint8_t)(0x40 | (reg > 7 ? 4 : 0) | (rm > 7 ? 1 : 0)));
     byte(a, 0x0f); byte(a, op); byte(a, (uint8_t)(0xc0 | (reg & 7) << 3 | (rm & 7)));
 }
-static void be_mov(as *a, int dst, int src) { if (dst != src) sse(a, 0xf2, 0x10, dst, src); }
+static void be_mov(as *a, int dst, int src) {
+    if (dst == src) return;
+    if (dst > 7 || src > 7) byte(a, (uint8_t)(0x40 | (dst > 7 ? 4 : 0) | (src > 7 ? 1 : 0)));
+    byte(a, 0x0f); byte(a, 0x28); byte(a, (uint8_t)(0xc0 | (dst & 7) << 3 | (src & 7)));
+}
 static void movm(as *a, int store, int reg, int rsp, uint32_t disp) {
     byte(a, 0xf2); if (reg > 7) byte(a, 0x44); byte(a, 0x0f); byte(a, store ? 0x11 : 0x10);
     byte(a, (uint8_t)(0x80 | (reg & 7) << 3 | (rsp ? 4 : 3))); if (rsp) byte(a, 0x24); imm32(a, disp);
 }
-static void be_load_var(as *a, int reg, int slot) { movm(a, 0, reg, 0, (uint32_t)slot * 8); }
-static void be_store_var(as *a, int slot, int reg) { movm(a, 1, reg, 0, (uint32_t)slot * 8); }
+static void be_load_mem(as *a, int reg, int slot) { movm(a, 0, reg, 0, (uint32_t)slot * 8); }
+static void be_store_mem(as *a, int slot, int reg) { movm(a, 1, reg, 0, (uint32_t)slot * 8); }
 static void be_const(as *a, int reg, double v) {
     uint64_t u; memcpy(&u, &v, 8); B(a, "\x48\xb8"); imm64(a, u);
     byte(a, 0x66); byte(a, (uint8_t)(0x48 | (reg > 7 ? 4 : 0))); byte(a, 0x0f); byte(a, 0x6e); byte(a, (uint8_t)(0xc0 | (reg & 7) << 3));
@@ -27,9 +31,11 @@ static void be_jump(as *a, label *l) { jcc(a, 0, l); }
 static void be_jump_back(as *a, uint32_t target) { byte(a, 0xe9); imm32(a, 0); if (!a->bad) be_patch(a, a->n - 4, target); }
 static void be_call(as *a, double (*fn)(double, double), int d) {
     for (int k = 0; k < d; k++) movm(a, 1, k, 1, (uint32_t)k * 8);
+    cache_flush(a);
     be_mov(a, 0, d); be_mov(a, 1, d + 1);
     B(a, "\x48\xb8"); imm64(a, (uint64_t)(uintptr_t)fn); B(a, "\xff\xd0");
     be_mov(a, d, 0);
+    cache_reload(a);
     for (int k = 0; k < d; k++) movm(a, 0, k, 1, (uint32_t)k * 8);
 }
 static void be_bitop(as *a, int op, int d) {
@@ -104,11 +110,13 @@ static void be_store_prepare(as *a, int kind, int v) {
         label fits = { 0 };
         B(a, "\xf2\x49\x0f\x2c\xd6");
         B(a, "\x48\x83\xfa\x01"); jcc(a, 0x81, &fits);
-        for (int k = 0; k <= v; k++) movm(a, 1, k, 1, (uint32_t)k * 8);
+        for (int k = 0; k <= v && k < MAX_DEPTH; k++) movm(a, 1, k, 1, (uint32_t)k * 8);
+        cache_flush(a);
         be_mov(a, 0, 14);
         B(a, "\x48\xb8"); imm64(a, (uint64_t)(uintptr_t)h_toint); B(a, "\xff\xd0");
         be_mov(a, 14, 0);
-        for (int k = 0; k <= v; k++) movm(a, 0, k, 1, (uint32_t)k * 8);
+        cache_reload(a);
+        for (int k = 0; k <= v && k < MAX_DEPTH; k++) movm(a, 0, k, 1, (uint32_t)k * 8);
         be_place(a, &fits);
     }
 }
@@ -129,12 +137,13 @@ static void be_prologue(as *a) {
     B(a, "\x48\x89\xfb\x41\x89\xf4\x49\x89\xd5");
 }
 static void be_if_no_budget(as *a, label *l) { B(a, "\x4d\x85\xe4"); jcc(a, 0x84, l); }
-static void be_dec_budget(as *a) { B(a, "\x49\xff\xcc"); }
+static void be_loop_back(as *a, uint32_t target) { B(a, "\x49\xff\xcc\x0f\x85"); imm32(a, 0); if (!a->bad) be_patch(a, a->n - 4, target); }
 static void be_budget(as *a) {
     label go_on = { 0 };
     B(a, "\x49\xff\xcc"); jcc(a, 0x85, &go_on);
+    cache_flush(a);
     B(a, "\x4c\x89\xef\x48\xb8"); imm64(a, (uint64_t)(uintptr_t)h_more); B(a, "\xff\xd0");
-    B(a, "\x49\x89\xc4\x48\x85\xc0"); jcc(a, 0x84, &a->halt);
+    B(a, "\x49\x89\xc4"); cache_reload(a); B(a, "\x48\x85\xc0"); jcc(a, 0x84, &a->halt);
     be_place(a, &go_on);
 }
 static void be_exit(as *a, uint64_t flag, int with_budget) {
@@ -143,3 +152,6 @@ static void be_exit(as *a, uint64_t flag, int with_budget) {
     B(a, "\x48\x81\xc4\x80\x00\x00\x00\x41\x5d\x41\x5c\x5b\xc3");
 }
 #define SCRATCH 0
+#define CACHE0 MAX_DEPTH
+#define NCACHE 5
+static void be_finish(as *a) { (void)a; }

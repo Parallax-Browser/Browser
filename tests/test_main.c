@@ -641,6 +641,7 @@ static void t_tree_vectors(void) {
     }
 }
 static void csv(const char *l) { printf("mem,%s\n", l); }
+void t_webview(void);
 int main(void) {
     printf("# area,passed,total\n");
     area("core.arena", t_arena); area("core.pool", t_pool); area("core.vec", t_vec);
@@ -662,6 +663,7 @@ int main(void) {
     area("codec.image", t_image_new);
     area("parse.charset", t_charset_new);
     area("dom.bindings", t_domjs_new);
+    area("embed.webview", t_webview);
     area("embed.engine", t_engine);
     printf("# mem,subsystem,current,peak\n"); mem_report_csv(csv);
     printf("# total,%d,%d\n", t_pass, t_total);

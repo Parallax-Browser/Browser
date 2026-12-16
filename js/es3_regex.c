@@ -524,6 +524,32 @@ jobj *js_regexp_result(JS *J, jobj *rx, jstr *s, const int32_t *caps) {
     jv groups = JV_UNDEF;
     if (js_re_nnames(rx->re)) { jobj *g = js_regexp_groups(J, rx, a); if (g) groups = jv_fromobj(g); }
     js_define_cstr(J, a, "groups", groups, 0);
+    if (rx->re->flagbits & 1) {
+        jobj *ia = js_array_new(J, 0);
+        if (ia) {
+            js_push(J, jv_fromobj(ia));
+            for (uint32_t i = 0; i <= n; i++) {
+                jv pair = JV_UNDEF;
+                if (caps[2 * i] >= 0) { jv d[2] = { jv_num(caps[2 * i]), jv_num(caps[2 * i + 1]) }; jobj *p = js_array_of(J, 2, d); if (p) { js_push(J, jv_fromobj(p)); pair = jv_fromobj(p); } }
+                js_put_index(J, ia, i, pair);
+            }
+            jv ig = JV_UNDEF;
+            if (js_re_nnames(rx->re)) {
+                jobj *g = js_obj_new(J, 0, C_OBJECT);
+                if (g) {
+                    js_push(J, jv_fromobj(g));
+                    for (uint32_t k = 0; k < js_re_nnames(rx->re); k++) {
+                        uint32_t len, idx; const uint16_t *nm = js_re_name(rx->re, k, &len, &idx);
+                        jv v; js_get_index(J, ia, idx, &v);
+                        js_define(J, g, js_intern(J, js_str_new(J, nm, len)), v, 0);
+                    }
+                    ig = jv_fromobj(g);
+                }
+            }
+            js_define_cstr(J, ia, "groups", ig, 0);
+            js_define_cstr(J, a, "indices", jv_fromobj(ia), 0);
+        }
+    }
     js_pop(J, 1); return a;
 }
 static int this_rx(JS *J, jv self, jobj **o) {

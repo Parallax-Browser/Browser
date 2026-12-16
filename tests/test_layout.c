@@ -243,16 +243,16 @@ static int cs_conv(const char *in, size_t n, const char *http, const char *expec
 }
 static void t_charsets(void) {
     CHECK(cs_conv("a\xe4\xf6", 3, 0, "a\xc3\xa4\xc3\xb6", "windows-1252"));
-    CHECK(cs_conv("a\xc3\xa4", 3, 0, "a\xc3\xa4", "utf-8"));
-    CHECK(cs_conv("\xef\xbb\xbfx", 4, "iso-8859-2", "x", "utf-8"));
-    CHECK(cs_conv("\xb1", 1, "iso-8859-2", "\xc4\x85", "iso-8859-2"));
+    CHECK(cs_conv("a\xc3\xa4", 3, 0, "a\xc3\xa4", "UTF-8"));
+    CHECK(cs_conv("\xef\xbb\xbfx", 4, "iso-8859-2", "x", "UTF-8"));
+    CHECK(cs_conv("\xb1", 1, "iso-8859-2", "\xc4\x85", "ISO-8859-2"));
     CHECK(cs_conv("\xe0\xe1", 2, "windows-1251", "\xd0\xb0\xd0\xb1", "windows-1251"));
-    CHECK(cs_conv("\xc1", 1, "koi8-r", "\xd0\xb0", "koi8-r"));
+    CHECK(cs_conv("\xc1", 1, "koi8-r", "\xd0\xb0", "KOI8-R"));
     CHECK(cs_conv("\x80\x93", 2, "windows-1252", "\xe2\x82\xac\xe2\x80\x9c", 0));
-    CHECK(cs_conv("<meta charset=\"iso-8859-7\">\xe1", 28, 0, "<meta charset=\"iso-8859-7\">\xce\xb1", "iso-8859-7"));
+    CHECK(cs_conv("<meta charset=\"iso-8859-7\">\xe1", 28, 0, "<meta charset=\"iso-8859-7\">\xce\xb1", "ISO-8859-7"));
     CHECK(cs_conv("<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=windows-1251\">\xe0", strlen("<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=windows-1251\">") + 1, 0, "<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=windows-1251\">\xd0\xb0", "windows-1251"));
     CHECK(cs_conv("x\xe4", 2, "unknown-charset", "x\xc3\xa4", "windows-1252"));
-    CHECK(cs_conv("\xff\xfe" "A\0", 4, 0, "A", "utf-16le"));
+    CHECK(cs_conv("\xff\xfe" "A\0", 4, 0, "A", "UTF-16LE"));
     CHECK(charset_known("ISO-8859-15") && charset_known("latin1") && !charset_known("x-unbekannt"));
 }
 void t_charset_new(void) { t_charsets(); }

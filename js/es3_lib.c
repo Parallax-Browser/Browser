@@ -150,19 +150,21 @@ NATIVE(array_ctor) {
     for (int i = 0; i < argc; i++) if (js_put_index(J, a, (uint32_t)i, argv[i])) return 1;
     (void)self; return 0;
 }
+typedef struct jlink { jobj *o; struct jlink *up; } jlink;
 static int join_impl(JS *J, jobj *o, jstr *sep, jv *ret) {
+    for (jlink *l = J->joining; l; l = l->up) if (l->o == o) { uint16_t z = 0; jstr *e = js_str_new(J, &z, 0); if (!e) return js_throw(J, 1, "Out of memory"); *ret = jv_fromstr(e); return 0; }
+    if ((uintptr_t)__builtin_frame_address(0) < J->cs_limit) return js_throw(J, 1, "Maximum call stack size exceeded");
     uint32_t len; if (len_of(J, o, &len)) return 1;
-    if (J->depth > 300) return js_throw(J, 1, "Too much recursion");
-    J->depth++;
+    jlink me = { o, J->joining }; J->joining = &me;
     sbuf b = {0};
     for (uint32_t i = 0; i < len; i++) {
         if (i) js_sb_add(&b, sep->s, sep->len);
-        jv e; if (js_get_index(J, o, i, &e)) { free(b.p); J->depth--; return 1; }
+        jv e; if (js_get_index(J, o, i, &e)) { free(b.p); J->joining = me.up; return 1; }
         if (JV_TAGOF(e) == JT_UNDEF || JV_TAGOF(e) == JT_NULL) continue;
-        jstr *s; if (js_to_string(J, e, &s)) { free(b.p); J->depth--; return 1; }
+        jstr *s; if (js_to_string(J, e, &s)) { free(b.p); J->joining = me.up; return 1; }
         js_sb_add(&b, s->s, s->len);
     }
-    J->depth--;
+    J->joining = me.up;
     return result_str(J, &b, ret);
 }
 NATIVE(array_join) {
@@ -543,6 +545,15 @@ static int error_make(JS *J, jv self, int argc, jv *argv, jv *ret, jobj *proto) 
     if (argc && JV_TAGOF(argv[0]) != JT_UNDEF) {
         jstr *m; js_push(J, jv_fromobj(e)); if (js_to_string(J, argv[0], &m)) return 1; js_pop(J, 1);
         js_define(J, e, J->a_message, jv_fromstr(m), PF_DONTENUM);
+    }
+    if (argc > 1 && jv_isobj(argv[1])) {
+        jstr *ck = js_intern_cstr(J, "cause"); jv c;
+        if (js_find_own(jv_obj(argv[1]), ck) || jv_isobj(argv[1])) {
+            js_push(J, jv_fromobj(e));
+            if (js_get(J, jv_obj(argv[1]), ck, &c)) return 1;
+            if (js_find_own(jv_obj(argv[1]), ck)) js_define(J, e, ck, c, PF_DONTENUM);
+            js_pop(J, 1);
+        }
     }
     *ret = jv_fromobj(e); return 0;
 }

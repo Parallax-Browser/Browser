@@ -7,17 +7,18 @@ MACH := -mrvl -mcpu=750 -meabi -mhard-float
 DEFS := -DDISABLE_GPU -D_GNU_SOURCE -DPLAT_CA_EMBEDDED -DPLAT_NO_TLS -DCO_STACK="(128u<<10)" -DJS_STACK_ROOM="(768u<<10)" \
 	-DMBEDTLS_USER_CONFIG_FILE='"parallax_mbedtls.h"'
 CFLAGS := -std=gnu11 -O2 $(MACH) $(DEFS) -ffunction-sections -fdata-sections -fwrapv -Iplatform/wii/compat -Iplatform/wii \
-	-Ithird_party/mbedtls/include -I$(DEVKITPRO)/libogc/include -Ithird_party/miniav/include -Ithird_party/miniav/src
+	-Ithird_party/mbedtls/include -I$(DEVKITPRO)/libogc/include -Ithird_party/miniav/include -Ithird_party/miniav/src $(EXTRA)
 LIBS := -L$(DEVKITPRO)/libogc/lib/wii -lwiiuse -lbte -lfat -lasnd -logc -lm
+WRAPMEM := -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup
 ENGINE := $(filter-out platform/posix.c,$(filter %.c,$(shell sed -n 's/^SRC = //p' Makefile)))
 MBEDTLS := $(wildcard third_party/mbedtls/library/*.c)
 MINIAV := $(addprefix third_party/miniav/src/,m264.c maac.c mmp4.c cabac.c cabac_tables.c) third_party/miniav/wii/player.c
-SRC := platform/wii/platform_wii.c platform/tls_mbedtls.c media/media_none.c $(ENGINE) tools/wii.c tools/wii_ui.c tools/wii_stream.c $(MBEDTLS) $(MINIAV)
+SRC := platform/wii/platform_wii.c platform/tls_mbedtls.c media/media.c media/media_native.c media/mse.c media/media_noffmpeg.c third_party/pdmp3/pdmp3_core.c $(ENGINE) tools/wii.c tools/wii_ui.c tools/wii_stream.c $(MBEDTLS) $(MINIAV)
 OBJ := $(SRC:%.c=$(BUILD)/%.o) $(BUILD)/platform/wii/context.o $(BUILD)/cacert.o
 
 $(BUILD)/parallax.dol: $(BUILD)/parallax.elf ; $(ELF2DOL) $< $@
 $(BUILD)/parallax.elf: $(OBJ)
-	$(CC) $(MACH) $(OBJ) $(LIBS) -Wl,--gc-sections -o $@
+	$(CC) $(MACH) $(OBJ) $(LIBS) $(WRAPMEM) -Wl,--gc-sections -o $@
 	@if $(DEVKITPRO)/devkitPPC/bin/powerpc-eabi-readelf -S $@ | grep -qE "\.t(bss|data)"; then echo "error: thread-local storage in $@ (use PLAT_TL)"; rm -f $@; exit 1; fi
 $(BUILD)/third_party/miniav/%.o: CFLAGS += -O3 -mmultiple -frename-registers -funroll-loops -w
 $(BUILD)/%.o: %.c ; @mkdir -p $(dir $@) && $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -36,3 +37,26 @@ wii-jstest: $(filter-out $(BUILD)/tools/wii%.o,$(OBJ))
 	$(CC) $(MACH) $(JSTEST)/main.o $^ $(LIBS) -Wl,--gc-sections -o $(JSTEST)/jstest.elf
 	$(ELF2DOL) $(JSTEST)/jstest.elf $(JSTEST)/jstest.dol
 .PHONY: wii-jstest
+
+PPC := $(DEVKITPRO)/devkitPPC/bin/powerpc-eabi-
+LIBOBJ := $(filter-out $(BUILD)/tools/wii%.o,$(OBJ))
+lib: $(BUILD)/libparallax.a
+$(BUILD)/libparallax.a: $(LIBOBJ) ; rm -f $@ && $(PPC)ar rcs $@ $^
+
+module: ; $(MAKE) -f Makefile.wii BUILD=build/wii-module EXTRA="-msdata=none -G0 -fno-common" build/wii-module/parallax.plm
+$(BUILD)/parallax.plm: $(LIBOBJ)
+	$(PPC)ld -r -T tools/module.ld --gc-sections -e plx_get_api -u plx_get_api $^ $$($(CC) $(MACH) -print-libgcc-file-name) -o $@
+	$(PPC)objcopy --strip-debug $@
+
+$(BUILD)/webview/demo.o: examples/webview_wii.c examples/demo.h examples/site.h include/parallax.h ; @mkdir -p $(dir $@) && $(CC) $(CFLAGS) -c $< -o $@
+$(BUILD)/webview/demo-module.o: examples/webview_wii.c examples/demo.h examples/site.h include/parallax.h include/parallax_loader.h ; @mkdir -p $(dir $@) && $(CC) $(CFLAGS) -DPLX_MODULE -c $< -o $@
+$(BUILD)/webview.elf: $(BUILD)/webview/demo.o $(BUILD)/libparallax.a ; $(CC) $(MACH) $^ $(LIBS) $(WRAPMEM) -Wl,--gc-sections -o $@
+$(BUILD)/webview.dol: $(BUILD)/webview.elf ; $(ELF2DOL) $< $@
+
+$(BUILD)/webview/imports.c: module tools/gen_imports.py ; @mkdir -p $(dir $@) && python3 -I tools/gen_imports.py $(PPC)nm build/wii-module/parallax.plm > $@
+$(BUILD)/webview/imports.o: $(BUILD)/webview/imports.c ; $(CC) $(CFLAGS) -fno-builtin -c $< -o $@
+$(BUILD)/webview-module.elf: $(BUILD)/webview/demo-module.o $(BUILD)/loader/plx_loader.o $(BUILD)/webview/imports.o ; $(CC) $(MACH) $^ $(LIBS) -Wl,--gc-sections -o $@
+$(BUILD)/webview-module.dol: $(BUILD)/webview-module.elf ; $(ELF2DOL) $< $@
+
+webview: $(BUILD)/webview.dol $(BUILD)/webview-module.dol
+.PHONY: lib module webview

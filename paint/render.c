@@ -34,7 +34,8 @@ static void fill(P *p, int x0, int y0, int x1, int y1, uint32_t c) {
     x0 -= p->sx; x1 -= p->sx; y0 -= p->sy; y1 -= p->sy;
     if (x0 < p->clip[0]) x0 = p->clip[0]; if (y0 < p->clip[1]) y0 = p->clip[1]; if (x1 > p->clip[2]) x1 = p->clip[2]; if (y1 > p->clip[3]) y1 = p->clip[3];
     if ((c >> 24) == 255) { for (int y = y0; y < y1; y++) { uint32_t *row = &p->cv->px[(size_t)y * (size_t)p->cv->w]; for (int x = x0; x < x1; x++) row[x] = c; } return; }
-    for (int y = y0; y < y1; y++) { uint32_t *row = &p->cv->px[(size_t)y * (size_t)p->cv->w]; for (int x = x0; x < x1; x++) row[x] = mix(row[x], c, 255); }
+    uint32_t under = 0, over = mix(0, c, 255);
+    for (int y = y0; y < y1; y++) { uint32_t *row = &p->cv->px[(size_t)y * (size_t)p->cv->w]; for (int x = x0; x < x1; x++) { if (row[x] != under) { under = row[x]; over = mix(under, c, 255); } row[x] = over; } }
 }
 static void fill_lu(P *p, lu x, lu y, lu w, lu h, uint32_t c) { fill(p, pxr(x), pxr(y), pxr(x + w), pxr(y + h), c); }
 static uint32_t shade(uint32_t c, int num, int den) { int r = (int)((c >> 16) & 255) * num / den, g = (int)((c >> 8) & 255) * num / den, b = (int)(c & 255) * num / den; if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255; return (c & 0xff000000u) | (uint32_t)(r << 16) | (uint32_t)(g << 8) | (uint32_t)b; }
@@ -140,7 +141,7 @@ static void region_blend(P *p, region *g, int alpha, const int rect[4], const in
 }
 static float mask_len(const char **q, const cstyle *c, int ref) {
     while (**q == ' ') (*q)++; char *e; float v = strtof(*q, &e); if (e == *q) { while (**q && **q != ' ') (*q)++; return -1; }
-    if (*e == '%') v = v * ref / 100; else if (!strncmp(e, "em", 2) || !strncmp(e, "rem", 3)) v *= (float)c->font_size / 64;
+    if (*e == '%') v = v * ref / 100; else if (!strncmp(e, "em", 2) || !strncmp(e, "rem", 3)) v *= (float)c->font_size / 64; else v *= cs_zoom;
     while (*e && *e != ' ') e++; *q = e; return v;
 }
 static uint8_t *mask_alpha(P *p, const cstyle *c, const region *g, const int rect[4]) {
@@ -169,7 +170,7 @@ static int shadow_parse(const char *s, const cstyle *c, shadow *o) {
         const char *b = s; int depth = 0; while (*s && (depth > 0 || (*s != ' ' && *s != ',' && *s != '\n'))) { if (*s == '(') depth++; else if (*s == ')') depth--; s++; }
         size_t len = (size_t)(s - b); char tok[96]; if (len >= sizeof tok) continue; memcpy(tok, b, len); tok[len] = 0;
         char *e; float f = strtof(tok, &e); uint32_t col;
-        if (e != tok && (isdigit((unsigned char)tok[0]) || tok[0] == '-' || tok[0] == '.' || tok[0] == '+')) { if (!strncmp(e, "em", 2) || !strncmp(e, "rem", 3)) f *= (float)c->font_size / 64; if (!(f > -10000 && f < 10000)) f = 0; if (n < 4) v[n++] = f; }
+        if (e != tok && (isdigit((unsigned char)tok[0]) || tok[0] == '-' || tok[0] == '.' || tok[0] == '+')) { if (!strncmp(e, "em", 2) || !strncmp(e, "rem", 3)) f *= (float)c->font_size / 64; else f *= cs_zoom; if (!(f > -10000 && f < 10000)) f = 0; if (n < 4) v[n++] = f; }
         else if (!strcmp(tok, "inset")) o->inset = 1; else if (cs_parse_color(tok, &col)) o->color = col;
     }
     o->x = v[0]; o->y = v[1]; o->blur = v[2] < 0 ? 0 : v[2] > 200 ? 200 : v[2]; o->spread = v[3]; return n >= 2;
@@ -745,8 +746,8 @@ static void z_add(P *p, zlist *zl, uint32_t id, lu px_, lu py_, const int clip[4
     if (c->position == POS_FIXED) { p->L->view_fixed = 1; px_ += (lu)p->sx * 64; py_ += (lu)p->sy * 64; }
     if (zl->n == zl->cap) { uint32_t nc = zl->cap ? zl->cap * 2 : 16; zent *q = realloc(zl->v, (size_t)nc * sizeof *q); if (!q) return; zl->v = q; zl->cap = nc; }
     zent *e = &zl->v[zl->n]; e->id = id; e->px = px_; e->py = py_; e->z = c->z_auto ? 0 : c->z_index; e->order = b->node; if (!e->order && b->owner) { uint32_t pp = lb_box(L, b->owner)->parent; if (pp) e->order = lb_box(L, pp)->node; }
-    e->seq = zl->n; e->ctx = !c->z_auto || is_group(c); memcpy(e->clip, clip, sizeof e->clip); zl->n++;
-    if (c->z_auto && !is_group(c)) z_collect(p, zl, id, px_ + b->x + b->dx, py_ + b->y + b->dy, clip, depth + 1);
+    e->seq = zl->n; e->ctx = !c->z_auto || is_group(c) || c->position == POS_FIXED || c->sticky; memcpy(e->clip, clip, sizeof e->clip); zl->n++;
+    if (!e->ctx) z_collect(p, zl, id, px_ + b->x + b->dx, py_ + b->y + b->dy, clip, depth + 1);
 }
 static void z_collect(P *p, zlist *zl, uint32_t id, lu X, lu Y, const int clip[4], int depth) {
     layout *L = p->L; lbox *b = lb_box(L, id); const cstyle *c = cs_style(L->s, b->style); if (depth > 200) return;

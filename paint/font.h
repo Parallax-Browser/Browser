@@ -9,4 +9,9 @@ int  font_xheight(int font);
 int  font_has(int font, uint32_t cp);
 int  font_render(int font, uint32_t cp, float px, float subx, float skew, glyph_bmp *out);
 void font_shutdown(void);
+int  font_web_family(const char *name);
+int  font_web_add(int family, int weight, const char *url, const uint8_t *data, uint32_t len);
+int  font_web_have(int family, const char *url);
+int  font_web_pick(int family, int weight);
+void font_web_reset(void);
 #endif

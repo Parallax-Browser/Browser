@@ -6,6 +6,7 @@
 #include <strings.h>
 #include "charset_tables.inc"
 #include "charset_cjk.inc"
+#include "charset_names.inc"
 
 static void norm(const char *in, char *out, size_t cap) {
     size_t k = 0; while (*in && isspace((unsigned char)*in)) in++;
@@ -106,16 +107,91 @@ int charset_prescan(const uint8_t *b, uint32_t n, char *label, uint32_t cap) {
 int charset_decode_page(const uint8_t *b, uint32_t n, const char *http_charset, strbuf *o, char *used) {
     char lab[64] = ""; const char *name = "utf-8"; int be = 0;
     if (n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf) { b += 3; n -= 3; goto utf8; }
-    if (n >= 2 && b[0] == 0xff && b[1] == 0xfe) { name = "utf-16le"; if (used) strcpy(used, name); return enc_decode(b, n, ENC_UTF16LE, o); }
-    if (n >= 2 && b[0] == 0xfe && b[1] == 0xff) { name = "utf-16be"; if (used) strcpy(used, name); return enc_decode(b, n, ENC_UTF16BE, o); }
+    if (n >= 2 && b[0] == 0xff && b[1] == 0xfe) { name = "UTF-16LE"; if (used) strcpy(used, name); return enc_decode(b, n, ENC_UTF16LE, o); }
+    if (n >= 2 && b[0] == 0xfe && b[1] == 0xff) { name = "UTF-16BE"; if (used) strcpy(used, name); return enc_decode(b, n, ENC_UTF16BE, o); }
     if (http_charset && charset_known(http_charset)) snprintf(lab, sizeof lab, "%s", http_charset);
     else if (!charset_prescan(b, n, lab, sizeof lab) || !charset_known(lab)) lab[0] = 0;
     if (!lab[0]) { if (valid_utf8(b, n)) goto utf8; snprintf(lab, sizeof lab, "windows-1252"); }
     if (is_utf8_label(lab)) goto utf8;
-    if (is_utf16_label(lab, &be)) {  if (http_charset) { if (used) snprintf(used, 32, "utf-16%s", be ? "be" : "le"); return enc_decode(b, n, be ? ENC_UTF16BE : ENC_UTF16LE, o); } goto utf8; }
-    if (mb_label(lab)) { if (used) { char nn[48]; norm(lab, nn, sizeof nn); snprintf(used, 32, "%.31s", nn); } return decode_mb(b, n, mb_label(lab), o); }
-    { const uint16_t *t = table_for(lab); if (!t) t = table_for("windows-1252"); if (used) { char nn[48]; norm(lab, nn, sizeof nn); snprintf(used, 32, "%.31s", nn); } return decode_sb(b, n, t, o); }
+    if (is_utf16_label(lab, &be)) {  if (http_charset) { if (used) snprintf(used, 32, "UTF-16%s", be ? "BE" : "LE"); return enc_decode(b, n, be ? ENC_UTF16BE : ENC_UTF16LE, o); } goto utf8; }
+    if (mb_label(lab)) { if (used) { const char *cn = charset_name(lab); char nn[48]; norm(lab, nn, sizeof nn); snprintf(used, 32, "%.31s", cn ? cn : nn); } return decode_mb(b, n, mb_label(lab), o); }
+    { const uint16_t *t = table_for(lab); if (!t) t = table_for("windows-1252"); if (used) { const char *cn = charset_name(lab); char nn[48]; norm(lab, nn, sizeof nn); snprintf(used, 32, "%.31s", cn ? cn : nn); } return decode_sb(b, n, t, o); }
 utf8:
-    if (used) strcpy(used, "utf-8");
+    if (used) strcpy(used, "UTF-8");
     return enc_utf8_decode(b, n, o);
+}
+
+const char *charset_name(const char *label) {
+    char n[64]; size_t k = 0; const char *e = label + strlen(label);
+    while (*label == ' ' || *label == '\t' || *label == '\n' || *label == '\f' || *label == '\r') label++;
+    while (e > label && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\f' || e[-1] == '\r')) e--;
+    if (e - label >= (long)sizeof n) return 0;
+    for (; label < e; label++) n[k++] = (*label >= 'A' && *label <= 'Z') ? (char)(*label + 32) : *label;
+    n[k] = 0;
+    size_t lo = 0, hi = sizeof cs_names / sizeof *cs_names;
+    while (lo < hi) { size_t m = (lo + hi) / 2; int c = strcmp(n, cs_names[m].label); if (!c) return cs_names[m].name; if (c < 0) hi = m; else lo = m + 1; }
+    return 0;
+}
+static int put_any(strbuf *o, uint32_t cp) {
+    if (cp < 0x10000) return put_cp(o, cp);
+    char t[4] = { (char)(0xf0 | cp >> 18), (char)(0x80 | ((cp >> 12) & 63)), (char)(0x80 | ((cp >> 6) & 63)), (char)(0x80 | (cp & 63)) };
+    return strbuf_append(o, t, 4);
+}
+static uint32_t decode_utf8_whatwg(const uint8_t *b, uint32_t n, int stream, strbuf *o, int *errors) {
+    uint32_t i = 0, run = 0;
+    while (i < n) {
+        uint8_t c = b[i];
+        if (c < 0x80) { i++; run++; continue; }
+        if (run) { strbuf_append(o, b + i - run, run); run = 0; }
+        uint32_t need, cp, lo = 0x80, hi = 0xbf;
+        if (c >= 0xc2 && c <= 0xdf) { need = 1; cp = c & 0x1f; }
+        else if (c >= 0xe0 && c <= 0xef) { need = 2; cp = c & 0xf; if (c == 0xe0) lo = 0xa0; if (c == 0xed) hi = 0x9f; }
+        else if (c >= 0xf0 && c <= 0xf4) { need = 3; cp = c & 7; if (c == 0xf0) lo = 0x90; if (c == 0xf4) hi = 0x8f; }
+        else { put_cp(o, 0xfffd); (*errors)++; i++; continue; }
+        uint32_t k = 1;
+        for (; k <= need && i + k < n; k++) {
+            uint8_t t = b[i + k]; if (t < lo || t > hi) break;
+            cp = (cp << 6) | (t & 63); lo = 0x80; hi = 0xbf;
+        }
+        if (k > need) { put_any(o, cp); i += k; continue; }
+        if (i + k >= n && stream) return i;
+        put_cp(o, 0xfffd); (*errors)++; i += k;
+    }
+    if (run) strbuf_append(o, b + n - run, run);
+    return n;
+}
+static uint32_t decode_utf16_whatwg(const uint8_t *b, uint32_t n, int be, int stream, strbuf *o, int *errors) {
+    uint32_t i = 0;
+    while (i + 1 < n) {
+        uint32_t u = be ? (uint32_t)b[i] << 8 | b[i + 1] : (uint32_t)b[i + 1] << 8 | b[i];
+        if (u >= 0xd800 && u <= 0xdbff) {
+            if (i + 3 >= n) { if (stream) return i; put_cp(o, 0xfffd); (*errors)++; i += 2; continue; }
+            uint32_t v = be ? (uint32_t)b[i + 2] << 8 | b[i + 3] : (uint32_t)b[i + 3] << 8 | b[i + 2];
+            if (v >= 0xdc00 && v <= 0xdfff) { put_any(o, 0x10000 + ((u - 0xd800) << 10) + (v - 0xdc00)); i += 4; continue; }
+            put_cp(o, 0xfffd); (*errors)++; i += 2; continue;
+        }
+        if (u >= 0xdc00 && u <= 0xdfff) { put_cp(o, 0xfffd); (*errors)++; i += 2; continue; }
+        put_cp(o, u); i += 2;
+    }
+    if (i < n) { if (stream) return i; put_cp(o, 0xfffd); (*errors)++; i = n; }
+    return n;
+}
+uint32_t charset_decode_as(const uint8_t *b, uint32_t n, const char *name, int stream, strbuf *o, int *errors) {
+    *errors = 0;
+    if (!strcmp(name, "UTF-8")) return decode_utf8_whatwg(b, n, stream, o, errors);
+    if (!strcmp(name, "UTF-16LE")) return decode_utf16_whatwg(b, n, 0, stream, o, errors);
+    if (!strcmp(name, "UTF-16BE")) return decode_utf16_whatwg(b, n, 1, stream, o, errors);
+    if (!strcmp(name, "x-user-defined")) { for (uint32_t i = 0; i < n; i++) put_cp(o, b[i] < 0x80 ? b[i] : 0xf700u + b[i]); return n; }
+    if (!strcmp(name, "replacement")) { if (n) { put_cp(o, 0xfffd); (*errors)++; } return n; }
+    uint32_t keep = 0, start = o->len;
+    if (mb_label(name)) {
+        if (stream && strcmp(name, "ISO-2022-JP")) { uint32_t j = n; while (j > 0 && b[j - 1] >= 0x80) j--; if ((n - j) & 1) keep = 1; }
+        decode_mb(b, n - keep, mb_label(name), o);
+    } else {
+        const uint16_t *t = table_for(name); if (!t) return 0;
+        decode_sb(b, n, t, o);
+    }
+    const char *s = strbuf_cstr(o);
+    for (uint32_t i = start; i + 2 < o->len; i++) if ((uint8_t)s[i] == 0xef && (uint8_t)s[i + 1] == 0xbf && (uint8_t)s[i + 2] == 0xbd) (*errors)++;
+    return n - keep;
 }

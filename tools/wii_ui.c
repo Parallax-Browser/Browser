@@ -1,4 +1,12 @@
 #include "wii_ui.h"
+static const struct { const char *name, *ua; } wui_uas[WUI_UA_COUNT] = {
+    { "Parallax", "Mozilla/5.0 (compatible; Parallax)" },
+    { "Mobile", "Mozilla/5.0 (Linux; Android 10; Mobile) Parallax/0.1" },
+    { "Nintendo 3DS", "Mozilla/5.0 (New Nintendo 3DS like iPhone) AppleWebKit/536.30 (KHTML, like Gecko) NX/3.0.0.5.22 Mobile NintendoBrowser/1.10.10166.JP" },
+    { "Opera (original Wii)", "Opera/9.30 (Nintendo Wii; U; ; 3642; en)" },
+};
+const char *wui_ua_string(int ua) { return wui_uas[ua >= 0 && ua < WUI_UA_COUNT ? ua : 0].ua; }
+const char *wui_ua_name(int ua) { return wui_uas[ua >= 0 && ua < WUI_UA_COUNT ? ua : 0].name; }
 #include "../core/mem.h"
 #include "../paint/font.h"
 #include "../platform/platform.h"
@@ -76,7 +84,7 @@ static void start_page(wui *u) { page_load_cancel(u->p); page_set_html(u->p, "ab
 
 static void complete_url(const char *in, char *out, size_t cap) {
     while (*in == ' ') in++;
-    if (strstr(in, "://") || !strncmp(in, "sd:", 3) || !strncmp(in, "data:", 5) || !strncmp(in, "file:", 5)) { snprintf(out, cap, "%s", in); return; }
+    if (strstr(in, "://") || !strncmp(in, "sd:", 3) || !strncmp(in, "usb:", 4) || !strncmp(in, "data:", 5) || !strncmp(in, "file:", 5)) { snprintf(out, cap, "%s", in); return; }
     if (!strchr(in, ' ') && (strchr(in, '.') || strchr(in, ':'))) { snprintf(out, cap, "https://%s", in); return; }
     ui_search_url(in, out, cap);
 }
@@ -111,7 +119,7 @@ static void on_open_window(void *ctx, const char *url, const char *name) { wui *
 static int on_play(void *ctx, const char *url) { wui *u = ctx; if (u->spin >= u->clicked_until) return 0; snprintf(u->video, sizeof u->video, "%s", url); u->clicked_until = 0; return 1; }
 static int on_busy(void *ctx) { wui *u = ctx; if (u->yield) u->yield(u->ctx); return u->quit; }
 static void options(wui *u, page_opts *o) {
-    memset(o, 0, sizeof *o); o->images = u->set.images; o->js = u->set.js; o->user_agent = u->set.opera_ua ? WUI_UA_OPERA : WUI_UA_PARALLAX;
+    memset(o, 0, sizeof *o); o->images = u->set.images; o->js = u->set.js; o->user_agent = wui_ua_string(u->set.ua);
     o->async = 1; o->img_max_px = 640 * 480; o->img_budget = 8u << 20;
     o->ui = u; o->on_alert = on_alert; o->on_open = on_open_window; o->on_busy = on_busy; o->play_external = on_play;
 }
@@ -186,37 +194,44 @@ static void key_press(wui *u, const wkey *k) {
     }
 }
 
+#ifdef WUI_MIRROR
+#define MENU_N 7
+static const int menu_order[MENU_N] = { 0, 1, 2, 3, 6, 4, 5 };
+#else
 #define MENU_N 6
+static const int menu_order[MENU_N] = { 0, 1, 2, 3, 4, 5 };
+#endif
 static void menu_rect(const wui *u, int *x, int *y, int *w, int *h) { *w = u->w - 2 * PAD_X < 440 ? u->w - 2 * PAD_X : 440; *h = 56 + MENU_N * ROW_H; *x = u->w - PAD_X - *w; *y = BAR_H + 6; }
 static int menu_at(const wui *u, int x, int y) { int mx, my, mw, mh; menu_rect(u, &mx, &my, &mw, &mh); if (x < mx || x >= mx + mw || y < my + 48 || y >= my + 48 + MENU_N * ROW_H) return -1; return (y - my - 48) / ROW_H; }
 static void apply(wui *u, int reload_page) { page_opts o; options(u, &o); page_set_options(u->p, &o); if (u->save) u->save(&u->set); if (reload_page) reload(u); u->dirty_all = 1; }
-static void menu_pick(wui *u, int i) {
-    switch (i) {
-    case 0: u->set.opera_ua = !u->set.opera_ua; apply(u, 1); break;
+static void menu_pick(wui *u, int row) {
+    switch (menu_order[row]) {
+    case 0: u->set.ua = (u->set.ua + 1) % WUI_UA_COUNT; apply(u, 1); break;
     case 1: u->set.js = !u->set.js; apply(u, 1); break;
     case 2: u->set.images = !u->set.images; apply(u, 1); break;
     case 3: u->set.stats = !u->set.stats; apply(u, 0); break;
     case 4: u->menu = 0; start_page(u); break;
     case 5: u->quit = 1; break;
+    case 6: u->set.mirror = !u->set.mirror; apply(u, 0); break;
     }
 }
 static void draw_menu(wui *u) {
     canvas *cv = &u->ui; int x, y, w, h; menu_rect(u, &x, &y, &w, &h);
     for (int j = BAR_H; j < u->h; j++) for (int i = 0; i < u->w; i++) blend(cv, i, j, 0x000000, 70);
     round_box(cv, x, y, w, h, 12, UI_LINE, 0xffffff); text(cv, x + 18, y + 30, "Settings", 0, 19, UI_ACCENT, x, x + w);
-    static const char *const name[MENU_N] = { "User agent", "JavaScript", "Images", "Timings", "Start page", "Quit" };
+    static const char *const name[7] = { "User agent", "JavaScript", "Images", "Timings", "Start page", "Quit", "Mirror to TV" };
     for (int i = 0; i < MENU_N; i++) {
-        int ry = y + 48 + i * ROW_H, on = i == 1 ? u->set.js : i == 2 ? u->set.images : i == 3 ? u->set.stats : -1;
+        int id = menu_order[i], ry = y + 48 + i * ROW_H, on = id == 1 ? u->set.js : id == 2 ? u->set.images : id == 3 ? u->set.stats : id == 6 ? u->set.mirror : -1;
         if (i == menu_at(u, u->px, u->py)) fill(cv, x + 2, ry, w - 4, ROW_H, UI_HOVER);
         fill(cv, x + 12, ry, w - 24, 1, UI_LINE);
-        text(cv, x + 18, ry + 25, name[i], 0, 16, UI_TEXT, x, x + w);
-        if (i == 0) {
-            const char *v = u->set.opera_ua ? "Opera (original Wii)" : "Parallax"; int tw = text(0, 0, 0, v, 0, 16, 0, 0, 0); text(cv, x + w - 18 - tw, ry + 25, v, 0, 16, UI_ACCENT, x, x + w);
+        text(cv, x + 18, ry + 25, name[id], 0, 16, UI_TEXT, x, x + w);
+        if (id == 0) {
+            const char *v = wui_ua_name(u->set.ua); int tw = text(0, 0, 0, v, 0, 16, 0, 0, 0); text(cv, x + w - 18 - tw, ry + 25, v, 0, 16, UI_ACCENT, x, x + w);
         } else if (on >= 0) {
             int sx = x + w - 62; round_fill(cv, sx, ry + 9, 44, 22, 11, on ? UI_ACCENT : UI_OFF); round_fill(cv, on ? sx + 24 : sx + 2, ry + 11, 18, 18, 9, 0xffffff);
         }
     }
-    const char *ua = u->set.opera_ua ? WUI_UA_OPERA : WUI_UA_PARALLAX;
+    const char *ua = wui_ua_string(u->set.ua);
     round_box(cv, x, y + h + 4, w, 24, 6, UI_LINE, UI_BAR); text(cv, x + 10, y + h + 21, ua, 0, 12, UI_MUTED, x + 6, x + w - 6);
 }
 
@@ -397,6 +412,7 @@ int wui_render(wui *u, double ms, int *y0, int *y1) {
     if (u->dirty_page) {
         uint64_t t = plat_now_ms(); page_sync(u->p); uint64_t t2 = plat_now_ms(); if (t2 - t > 0) u->t_layout = (unsigned)(t2 - t);
         sx = sy = 0; page_scroll(u->p, &sx, &sy); page_render_view(u->p, &u->view, sx, sy); u->t_paint = (unsigned)(plat_now_ms() - t2);
+        if (page_oom(u->p)) snprintf(u->status, sizeof u->status, "Out of memory: the page was stopped");
         u->shown_sx = sx; u->shown_sy = sy;
     }
     int bar_only = !u->dirty_page && !u->dirty_all && !u->notice;

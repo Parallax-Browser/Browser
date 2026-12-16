@@ -18,19 +18,34 @@ static int sniff_raster(const uint8_t *b, uint32_t n) {
 }
 void img_free(image *im) { free(im->px); free(im->delay_cs); memset(im, 0, sizeof *im); }
 
-typedef struct { const uint8_t *s; size_t n, pos; uint32_t bb; int bc; uint8_t *o; size_t on, ocap; int err; } inf;
-typedef struct { uint16_t cnt[16], sym[288]; } huff;
+typedef struct { const uint8_t *s; size_t n, pos; uint64_t bb; int bc; uint8_t *o; size_t on, ocap; int err; } inf;
+#define FB 9
+typedef struct { uint16_t cnt[16], sym[288], fast[1 << FB]; } huff;
+static inline void inf_need(inf *z, int n) { while (z->bc < n && z->pos < z->n) { z->bb |= (uint64_t)z->s[z->pos++] << z->bc; z->bc += 8; } }
 static int inf_bits(inf *z, int n) {
-    while (z->bc < n) { if (z->pos >= z->n) { z->err = 1; return 0; } z->bb |= (uint32_t)z->s[z->pos++] << z->bc; z->bc += 8; }
+    inf_need(z, n); if (z->bc < n) { z->err = 1; return 0; }
     int v = (int)(z->bb & ((1u << n) - 1)); z->bb >>= n; z->bc -= n; return v;
 }
 static void huff_build(huff *h, const uint8_t *len, int n) {
-    uint16_t off[16]; memset(h->cnt, 0, sizeof h->cnt);
+    uint16_t off[16]; memset(h->cnt, 0, sizeof h->cnt); memset(h->fast, 0, sizeof h->fast);
     for (int i = 0; i < n; i++) h->cnt[len[i]]++;
     h->cnt[0] = 0; off[1] = 0; for (int i = 1; i < 15; i++) off[i + 1] = (uint16_t)(off[i] + h->cnt[i]);
     for (int i = 0; i < n; i++) if (len[i]) h->sym[off[len[i]]++] = (uint16_t)i;
+    uint32_t code = 0, idx = 0;
+    for (int l = 1; l <= 15; l++) { code = (code + (l > 1 ? h->cnt[l - 1] : 0u)) << (l > 1); if (code + h->cnt[l] > (1u << l)) return; }
+    code = 0;
+    for (int l = 1; l <= FB; l++) {
+        for (uint32_t k = 0; k < h->cnt[l]; k++, code++) {
+            uint32_t rev = 0; for (int b = 0; b < l; b++) rev |= ((code >> b) & 1u) << (l - 1 - b);
+            for (uint32_t j = rev; j < (1u << FB); j += 1u << l) h->fast[j] = (uint16_t)(l << 9 | h->sym[idx + k]);
+        }
+        idx += h->cnt[l]; code <<= 1;
+    }
 }
 static int huff_dec(inf *z, const huff *h) {
+    inf_need(z, 15);
+    uint32_t e = h->fast[z->bb & ((1u << FB) - 1)];
+    if (e && (int)(e >> 9) <= z->bc) { z->bb >>= e >> 9; z->bc -= (int)(e >> 9); return (int)(e & 511); }
     int code = 0, first = 0, index = 0;
     for (int l = 1; l <= 15; l++) {
         code |= inf_bits(z, 1); if (z->err) return -1;
@@ -40,9 +55,10 @@ static int huff_dec(inf *z, const huff *h) {
     }
     z->err = 1; return -1;
 }
-static int inf_put(inf *z, uint8_t c) {
-    if (z->on >= z->ocap) { size_t nc = z->ocap ? z->ocap * 2 : 65536; uint8_t *p = realloc(z->o, nc); if (!p) { z->err = 1; return 0; } z->o = p; z->ocap = nc; }
-    z->o[z->on++] = c; return 1;
+static int inf_room(inf *z, size_t need) {
+    if (z->on + need <= z->ocap) return 1;
+    size_t nc = z->ocap ? z->ocap : 65536; while (nc < z->on + need) nc *= 2;
+    uint8_t *p = realloc(z->o, nc); if (!p) { z->err = 1; return 0; } z->o = p; z->ocap = nc; return 1;
 }
 static const uint16_t lbase[] = { 3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258 };
 static const uint8_t lext[] = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
@@ -51,14 +67,16 @@ static const uint8_t dext[] = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,1
 static int inflate_codes(inf *z, const huff *lh, const huff *dh, size_t limit) {
     for (;;) {
         int s = huff_dec(z, lh); if (s < 0) return 0;
-        if (s < 256) { if (z->on >= limit) { z->err = 1; return 0; } if (!inf_put(z, (uint8_t)s)) return 0; }
+        if (s < 256) { if (z->on >= limit) { z->err = 1; return 0; } if (!inf_room(z, 1)) return 0; z->o[z->on++] = (uint8_t)s; }
         else if (s == 256) return 1;
         else {
             s -= 257; if (s >= 29) { z->err = 1; return 0; }
             int len = lbase[s] + inf_bits(z, lext[s]); int ds = huff_dec(z, dh); if (ds < 0 || ds >= 30) { z->err = 1; return 0; }
             size_t dist = (size_t)dbase[ds] + (size_t)inf_bits(z, dext[ds]); if (z->err || dist > z->on) { z->err = 1; return 0; }
             if (z->on + (size_t)len > limit) { z->err = 1; return 0; }
-            for (int i = 0; i < len; i++) if (!inf_put(z, z->o[z->on - dist])) return 0;
+            if (!inf_room(z, (size_t)len)) return 0;
+            uint8_t *d = z->o + z->on, *src = d - dist; for (int i = 0; i < len; i++) d[i] = src[i];
+            z->on += (size_t)len;
         }
     }
 }
@@ -68,9 +86,10 @@ static uint8_t *inflate_buf(const uint8_t *s, size_t n, int zlib, size_t limit, 
     do {
         last = inf_bits(&z, 1); int type = inf_bits(&z, 2); if (z.err) break;
         if (type == 0) {
-            z.bb = 0; z.bc = 0; if (z.pos + 4 > z.n) { z.err = 1; break; }
+            z.pos -= (size_t)(z.bc / 8); z.bb = 0; z.bc = 0; if (z.pos + 4 > z.n) { z.err = 1; break; }
             unsigned len = le16(z.s + z.pos), nl = le16(z.s + z.pos + 2); z.pos += 4; if ((len ^ 0xffff) != nl || z.pos + len > z.n || z.on + len > limit) { z.err = 1; break; }
-            for (unsigned i = 0; i < len; i++) inf_put(&z, z.s[z.pos++]);
+            if (!inf_room(&z, len)) break;
+            memcpy(z.o + z.on, z.s + z.pos, len); z.on += len; z.pos += len;
         } else if (type == 1) {
             static huff lh, dh; static int init; if (!init) { uint8_t l[288]; int i = 0; for (; i < 144; i++) l[i] = 8; for (; i < 256; i++) l[i] = 9; for (; i < 280; i++) l[i] = 7; for (; i < 288; i++) l[i] = 8; huff_build(&lh, l, 288); uint8_t d[30]; memset(d, 5, 30); huff_build(&dh, d, 30); init = 1; }
             if (!inflate_codes(&z, &lh, &dh, limit)) break;

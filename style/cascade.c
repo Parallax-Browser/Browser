@@ -222,12 +222,13 @@ static int match_cond(cs_set *s, dom_document *d, const spseudo *p, uint32_t el)
     case SP_DEFINED: return 1;
     case SP_POPOVER: return dom_get_attribute(d, el, "popover-open") != 0;
     case SP_OPEN: return dom_get_attribute(d, el, "open") != 0;
+    case SP_HEADING: { const char *nm = dom_node_name(d, el); return !(dom_element_ns(d, el)) && nm && (nm[0] == 'h' || nm[0] == 'H') && nm[1] >= '1' && nm[1] <= '6' && !nm[2] && (p->a >> (nm[1] - '0') & 1); }
     case SP_ANYLINK: return (tag == T_a || tag == T_area) && dom_attr_a(d, el, dom_a_atom[A_href]) != 0;
     default: return 0;
     }
 }
 static int match_comp(cs_set *s, dom_document *d, const scomp *c, uint32_t el) {
-    if (c->tag_atom && dom_node_atom(d, el) != c->tag_atom) return 0;
+    if (c->tag_atom && dom_node_atom(d, el) != c->tag_atom && !(dom_element_ns(d, el) == DOM_NS_XML && c->tag && !strcasecmp(dom_node_name(d, el), cx(s, c->tag)))) return 0;
     if (c->id) { const char *v = dom_attr_a(d, el, dom_a_atom[A_id]); if (!v) return 0; if (s->quirks ? !ci_eq(v, cx(s, c->id)) : strcmp(v, cx(s, c->id))) return 0; }
     if (c->ncls) {
         const char *cl = dom_attr_a(d, el, dom_a_atom[A_class]); if (!cl) return 0;
@@ -237,7 +238,7 @@ static int match_comp(cs_set *s, dom_document *d, const scomp *c, uint32_t el) {
     for (uint32_t i = 0; i < c->nattr; i++) {
         const sattr *a = vec_at(&s->attrs, sizeof(sattr), c->attr + i); const char *v = dom_attr_a(d, el, a->atom); if (!v) return 0;
         if (a->op == 0) continue;
-        const char *want = cx(s, a->val); int ci = attr_ci(a->atom);
+        const char *want = cx(s, a->val); int ci = a->flag == 1 ? 1 : a->flag == 2 ? 0 : attr_ci(a->atom);
         if (!attr_match(v, want, a->op, ci)) return 0;
     }
     for (uint32_t i = 0; i < c->nps; i++) { const spseudo *p = vec_at(&s->pseudos, sizeof(spseudo), c->ps + i); if (match_cond(s, d, p, el) == p->neg) return 0; }
@@ -349,7 +350,7 @@ static void initial_style(cstyle *c) {
 }
 static void inherit_into(cstyle *c, const cstyle *p) {
     c->visibility = p->visibility; c->white_space = p->white_space; c->word_break = p->word_break; c->overflow_wrap = p->overflow_wrap; c->pointer_none = p->pointer_none; c->text_align = p->text_align; c->text_transform = p->text_transform; c->font_style = p->font_style;
-    c->font_small_caps = p->font_small_caps; c->font_family = p->font_family; c->list_type = p->list_type; c->list_pos = p->list_pos; c->border_collapse = p->border_collapse;
+    c->font_small_caps = p->font_small_caps; c->font_family = p->font_family; c->web_face = p->web_face; c->list_type = p->list_type; c->list_pos = p->list_pos; c->border_collapse = p->border_collapse;
     c->transparent = p->transparent; c->fill = p->fill; c->stroke = p->stroke; c->svg_set = p->svg_set; c->vars = p->vars; c->caption_side = p->caption_side; c->empty_cells = p->empty_cells; c->direction = p->direction; c->cursor = p->cursor; c->font_weight = p->font_weight; c->font_size = p->font_size;
     c->line_height = p->line_height; c->line_height_num = p->line_height_num; c->color = p->color; c->letter_spacing = p->letter_spacing; c->word_spacing = p->word_spacing;
     c->text_indent = p->text_indent; c->spacing_h = p->spacing_h; c->spacing_v = p->spacing_v; c->list_image = p->list_image; c->quotes = p->quotes; c->text_shadow = p->text_shadow; c->ul_offset = p->ul_offset;
@@ -372,7 +373,8 @@ static int cmp_entry(const void *a, const void *b) { const entry *x = a, *y = b;
 #else
 #define PLAT_STYLE_TL _Thread_local
 #endif
-static PLAT_STYLE_TL lu g_rem = PX(16);
+float cs_zoom = 1.0f;
+static PLAT_STYLE_TL lu g_rem = 1024;
 static PLAT_STYLE_TL const cs_set *g_set;
 static void calc_parts(int32_t off, lu font_size, double *px, double *pct) {
     cs_calc_ctx c = { font_size / 64.0, g_rem / 64.0, g_set && g_set->vw > 0 ? g_set->vw : 800, g_set && g_set->vh > 0 ? g_set->vh : 600 };
@@ -444,7 +446,7 @@ static void apply_all(cs_set *s, cstyle *c, const cstyle *parent, const cdecl_t 
     for (int i = 0; i < 4; i++) {
         if ((d = sp[P_BORDER_TOP_STYLE + i])) { if (d->kind == K_INHERIT) { if (parent) c->border_style[i] = parent->border_style[i]; } else c->border_style[i] = (uint8_t)d->a; }
     }
-    if ((d = sp[P_FONT_FAMILY])) { if (d->kind == K_INHERIT) { if (parent) c->font_family = parent->font_family; } else c->font_family = (uint8_t)d->a; }
+    if ((d = sp[P_FONT_FAMILY])) { if (d->kind == K_INHERIT) { if (parent) { c->font_family = parent->font_family; c->web_face = parent->web_face; } } else { c->font_family = (uint8_t)d->a; c->web_face = (uint8_t)(d->a >> 8); } }
     if ((d = sp[P_FONT_WEIGHT])) {
         int pw = parent ? parent->font_weight : 400;
         if (d->kind == K_INHERIT) c->font_weight = (uint16_t)pw;
@@ -553,7 +555,7 @@ static int parse_dim(const char *s, int32_t *a, int32_t *u) {
     if (!isdigit((unsigned char)*s)) return 0;
     double v = 0; while (isdigit((unsigned char)*s)) v = v * 10 + (*s++ - '0');
     if (*s == '.') { s++; double f = 0.1; while (isdigit((unsigned char)*s)) { v += (*s++ - '0') * f; f /= 10; } }
-    if (*s == '%') { *a = (int32_t)(v * 64); *u = UN_PCT; } else { *a = (int32_t)(v * 64); *u = UN_PX; }
+    if (*s == '%') { *a = (int32_t)(v * 64); *u = UN_PCT; } else { *a = (int32_t)(v * 64 * cs_zoom); *u = UN_PX; }
     return 1;
 }
 static void hput(vec *o, int prop, int kind, int32_t a, int32_t b) { cdecl_t *d = vec_push(o, sizeof(cdecl_t)); if (d) { d->prop = (uint16_t)prop; d->important = 0; d->kind = (uint8_t)kind; d->a = a; d->b = b; } }
@@ -704,11 +706,12 @@ uint32_t cs_compute(cs_set *s, dom_document *d, uint32_t el, uint32_t parent_sty
     gather(s, d, el, pseudo, &cand);
     int matched = 0;
     uint32_t tscope = d->shadows.len ? dom_tree_scope(d, el) : 0, host_root = d->shadows.len ? dom_shadow_root(d, el, 0) : 0, slot_root = d->shadows.len ? dom_shadow_root(d, dom_parent(d, el), 0) : 0;
+    uint32_t tscope_c = cs_canon_scope(s, tscope), host_c = cs_canon_scope(s, host_root), slot_c = cs_canon_scope(s, slot_root);
     for (uint32_t i = 0; i < cand.len; i++) {
         uint32_t ri = ((uint32_t *)cand.data)[i]; const crule *r = vec_at(&s->rules, sizeof(crule), ri);
         if (r->pseudo != pseudo || !r->media_ok || (s->anc_on && !anc_ok(s, r))) continue;
-        if (r->origin != ORIGIN_UA && (r->hostkind == 1 ? !r->scope || r->scope != host_root : r->hostkind == 2 ? !r->scope || r->scope != slot_root : r->scope != tscope)) continue;
-        s->match_scope = r->origin == ORIGIN_UA ? 0 : r->scope;
+        if (r->origin != ORIGIN_UA && (r->hostkind == 1 ? !r->scope || r->scope != host_c : r->hostkind == 2 ? !r->scope || r->scope != slot_c : r->scope != tscope_c)) continue;
+        s->match_scope = r->origin == ORIGIN_UA ? 0 : r->hostkind == 1 ? host_root : r->hostkind == 2 ? slot_root : tscope;
         if (!match_from(s, d, r, (int)r->ncomp - 1, el)) continue;
         matched++;
         for (uint32_t k = 0; k < r->ndecl; k++) {
@@ -802,7 +805,7 @@ uint32_t cs_first_line_merge(cs_set *s, uint32_t child, uint32_t block, uint32_t
     const cstyle *cp = cs_style(s, child), *bp = cs_style(s, block), *fp = cs_style(s, fl); if (!cp || !bp || !fp) return child;
     cstyle c = *cp;
 #define M(f) if (!memcmp(&c.f, &bp->f, sizeof c.f)) memcpy(&c.f, &fp->f, sizeof c.f)
-    M(color); M(font_size); M(font_family); M(font_weight); M(font_style); M(font_small_caps); M(text_transform); M(letter_spacing); M(word_spacing); M(line_height); M(line_height_num); M(text_decoration);
+    M(color); M(font_size); M(font_family); M(web_face); M(font_weight); M(font_style); M(font_small_caps); M(text_transform); M(letter_spacing); M(word_spacing); M(line_height); M(line_height_num); M(text_decoration);
 #undef M
     if (!(c.bg_color >> 24)) { c.bg_color = fp->bg_color; }
     return intern_style(s, &c);
@@ -839,6 +842,14 @@ int cs_style_subtree(cs_set *s, dom_document *d, uint32_t doc, int js_enabled) {
     cs_set_node_style(s, doc, root);
     return style_walk(s, d, doc, 0, root, js_enabled);
 }
+int cs_has_sibling_rules(cs_set *s) {
+    if (s->sib_n != s->comps.len + 1) {
+        s->sib_has = 0;
+        for (uint32_t i = 0; i < s->comps.len; i++) { uint8_t c = ((const scomp *)vec_at(&s->comps, sizeof(scomp), i))->comb; if (c == '+' || c == '~') { s->sib_has = 1; break; } }
+        s->sib_n = s->comps.len + 1;
+    }
+    return s->sib_has;
+}
 int cs_restyle_element(cs_set *s, dom_document *d, uint32_t node, int js_enabled) {
     if (d->shadows.len || dom_node_kind(d, node) != DOM_ELEMENT) return 0;
     for (uint32_t i = 0; i < s->attrs.len; i++) if (!strcasecmp(cx(s, ((const sattr *)vec_at(&s->attrs, sizeof(sattr), i))->name), "style")) return 0;
@@ -854,9 +865,9 @@ static const char ua_css[] =
 "li{display:list-item}\n"
 "slot{display:contents}\n"
 "head,script,style,title,link,meta,base,basefont,area,param,bgsound,noframes,template,dialog,[hidden],[popover]:not([popover-open]),details:not([open])>:not(summary){display:none}\n"
-"dialog[open]{display:block;position:absolute;left:20%;width:60%;margin:1em 0;padding:1em;border:2px solid;background:white;color:black;z-index:1000}dialog[data-modal]{position:fixed;top:15%;margin:0;box-shadow:0 0 0 2000px rgba(0,0,0,.4)}\n"
+"dialog[open],dialog[popover-open]{display:block;position:absolute;left:20%;width:60%;margin:1em 0;padding:1em;border:2px solid;background:white;color:black;z-index:1000}dialog[data-modal]{position:fixed;top:15%;margin:0;box-shadow:0 0 0 2000px rgba(0,0,0,.4)}\n"
 "mark{background:#ff0;color:#000}rt{font-size:60%;vertical-align:super}rp{display:none}summary::before{content:\"+ \"}details[open]>summary::before{content:\"- \"}\n"
-"article,aside,details,dialog[open],figcaption,figure,footer,header,hgroup,main,nav,search,section,summary{display:block}figure{margin:1em 40px}\n"
+"article,aside,details,dialog[open],dialog[popover-open],figcaption,figure,footer,header,hgroup,main,nav,search,section,summary{display:block}figure{margin:1em 40px}\n"
 "table{display:table}tr{display:table-row}thead{display:table-header-group}tbody{display:table-row-group}tfoot{display:table-footer-group}\n"
 "col{display:table-column}colgroup{display:table-column-group}td,th{display:table-cell}caption{display:table-caption}\n"
 "input,select,textarea,button,marquee{display:inline-block}\n"

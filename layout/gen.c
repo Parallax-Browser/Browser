@@ -1,4 +1,5 @@
 #include "lint.h"
+#include "../paint/font.h"
 #include <ctype.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@ static void detach(layout *L, uint32_t id) {
 const char *lb_text(const layout *L, const lbox *b) { return (const char *)L->text.data + b->text_off; }
 static uint32_t add_text(layout *L, const char *s, uint32_t n) { uint32_t off = L->text.len; strbuf_append(&L->text, s, n); return off; }
 uint32_t lb_font_for(const cstyle *c) {
+    if (c->web_face) { int w = font_web_pick(c->web_face, c->font_weight); if (w >= 0) return (uint32_t)w; }
     int fam = c->font_family == FF_MONO ? 2 : (c->font_family == FF_SANS || c->font_family == FF_FANTASY) ? 0 : 1;
     if (c->font_family == FF_CURSIVE) fam = 1;
     return (uint32_t)(fam * 2 + (c->font_weight >= 600 ? 1 : 0));

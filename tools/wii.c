@@ -4,12 +4,12 @@
 #include "../paint/font.h"
 #include "ui.h"
 #include "wii_cursor.h"
+#include "wii_storage.h"
 #include "../third_party/miniav/wii/player.h"
 #include <gccore.h>
 #include <unistd.h>
 #include <ogc/mutex.h>
 #include <wiiuse/wpad.h>
-#include <fat.h>
 #include <sys/stat.h>
 #include <ogc/lwp_watchdog.h>
 #include <malloc.h>
@@ -18,10 +18,10 @@
 #include <string.h>
 
 #define STACK (1u << 20)
-#define DIR_SD "sd:/parallax"
 static GXRModeObj *mode;
 static uint32_t *xfb[2];
-static int cur, sd, quit_wanted;
+static int cur, quit_wanted;
+static const char *dir;
 static uint32_t *shadow;
 
 static void convert(const canvas *cv, int y0, int y1_, uint32_t *out) {
@@ -76,25 +76,25 @@ static void present(int w, int h, int px, int py) {
 
 static void settings_load(wui_settings *s) {
     memset(s, 0, sizeof *s); s->js = 1; s->images = 1;
-    FILE *f = sd ? fopen(DIR_SD "/settings.txt", "r") : 0; if (!f) return;
+    FILE *f = dir ? fopen(wii_path(dir, "settings.txt"), "r") : 0; if (!f) return;
     char k[32]; int v;
     while (fscanf(f, " %31[a-z_]=%d", k, &v) == 2) {
-        if (!strcmp(k, "opera_ua")) s->opera_ua = v != 0; else if (!strcmp(k, "js")) s->js = v != 0;
+        if (!strcmp(k, "opera_ua")) { if (v) s->ua = WUI_UA_OPERA; } else if (!strcmp(k, "ua")) s->ua = v >= 0 && v < WUI_UA_COUNT ? v : 0; else if (!strcmp(k, "js")) s->js = v != 0;
         else if (!strcmp(k, "images")) s->images = v != 0; else if (!strcmp(k, "stats")) s->stats = v != 0;
         else if (!strcmp(k, "welcomed")) s->welcomed = v != 0;
     }
     fclose(f);
 }
 static void settings_save(const wui_settings *s) {
-    if (!sd) return; mkdir(DIR_SD, 0777);
-    FILE *f = fopen(DIR_SD "/settings.txt", "w"); if (!f) return;
-    fprintf(f, "opera_ua=%d\njs=%d\nimages=%d\nstats=%d\nwelcomed=%d\n", s->opera_ua, s->js, s->images, s->stats, s->welcomed); fclose(f);
+    if (!dir) return; mkdir(dir, 0777);
+    FILE *f = fopen(wii_path(dir, "settings.txt"), "w"); if (!f) return;
+    fprintf(f, "ua=%d\njs=%d\nimages=%d\nstats=%d\nwelcomed=%d\n", s->ua, s->js, s->images, s->stats, s->welcomed); fclose(f);
 }
 static void seed(void) {
-    unsigned char b[32]; if (!sd) return;
-    FILE *f = fopen(DIR_SD "/random.bin", "rb"); if (f) { size_t n = fread(b, 1, sizeof b, f); plat_wii_stir(b, n); fclose(f); }
-    mkdir(DIR_SD, 0777); plat_wii_random(b, sizeof b);
-    f = fopen(DIR_SD "/random.bin", "wb"); if (f) { fwrite(b, 1, sizeof b, f); fclose(f); }
+    unsigned char b[32]; if (!dir) return;
+    FILE *f = fopen(wii_path(dir, "random.bin"), "rb"); if (f) { size_t n = fread(b, 1, sizeof b, f); plat_wii_stir(b, n); fclose(f); }
+    mkdir(dir, 0777); plat_wii_random(b, sizeof b);
+    f = fopen(wii_path(dir, "random.bin"), "wb"); if (f) { fwrite(b, 1, sizeof b, f); fclose(f); }
 }
 
 static void read_pointer(int W, int H, int *px, int *py);
@@ -202,7 +202,7 @@ static void film_close(wui *u, int finished) {
 }
 static void film_open(wui *u, const char *url) {
     char err[200] = "";
-    screen.st = wstream_open(url, WUI_UA_PARALLAX, err, sizeof err);
+    screen.st = wstream_open(url, wui_ua_string(WUI_UA_PARALLAX), err, sizeof err);
     if (screen.st) {
         wii_source src = { screen.st, film_read, wstream_size(screen.st) };
         if (!wii_player_open(&src, mode, xfb[0], xfb[1])) {
@@ -243,11 +243,12 @@ static void *run(void *unused) {
     (void)unused;
     int W = mode->fbWidth, H = mode->xfbHeight;
     shadow = memalign(32, (size_t)W * H * 2); if (!shadow) return 0;
-    sd = fatInitDefault(); seed();
+    dir = wii_storage(); seed();
     wui_settings set; settings_load(&set);
     wui *u = wui_new(W, H, &set, settings_save, yield, 0); if (!u) { SYS_Report("[parallax] out of memory\n"); return 0; }
-    FILE *f = sd ? fopen(DIR_SD "/index.html", "rb") : 0;
-    if (f) { fclose(f); wui_open(u, DIR_SD "/index.html"); } else wui_open(u, 0);
+    char home[96]; snprintf(home, sizeof home, "%s", dir ? wii_path(dir, "index.html") : "");
+    FILE *f = dir ? fopen(home, "rb") : 0;
+    if (f) { fclose(f); wui_open(u, home); } else wui_open(u, 0);
     int px = -1, py = 0, frames = 0; uint64_t last = ticks_to_millisecs(gettime());
     if (LWP_MutexInit(&ui.lock, false) < 0 || LWP_CreateThread(&ui.thread, ui_thread, 0, 0, 32 * 1024, 80) < 0) return 0;
     while (film.on || (!wui_quit(u) && !quit_wanted)) {

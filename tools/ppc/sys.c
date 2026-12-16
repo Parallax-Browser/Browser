@@ -59,6 +59,7 @@ int mprotect(void *p, size_t n, int prot) { return (int)sys(SYS_mprotect, p, n, 
 
 void __eabi(void) {}
 void *plat_alloc(size_t n) { return calloc(1, n ? n : 1); }
+size_t plat_mem_available(void) { return (size_t)-1; }
 void plat_free(void *p, size_t n) { (void)n; free(p); }
 double plat_wall_ms(void) { struct timeval tv; gettimeofday(&tv, 0); return (double)tv.tv_sec * 1000.0 + tv.tv_usec / 1000; }
 double plat_tz_offset_ms(double utc_ms) { (void)utc_ms; return 0; }

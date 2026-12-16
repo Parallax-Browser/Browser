@@ -1,5 +1,6 @@
 #include "es3_int.h"
 #include "../core/mem.h"
+#include "../platform/platform.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -130,8 +131,14 @@ int js_concat(JS *J, jv a, jv b, jv *out) {
 static int str_eq(const jstr *a, const jstr *b) {
     return a == b || (a->len == b->len && a->hash == b->hash && !((a->h.flags ^ b->h.flags) & (SF_BIG | SF_BIGNEG)) && !memcmp(a->s, b->s, (size_t)a->len * 2));
 }
+jstr *js_intern_find(JS *J, const uint16_t *s, uint32_t len) {
+    if (!J->icap) return 0;
+    uint32_t h = hash16(s, len);
+    for (jstr *p = J->itab[h & (J->icap - 1)]; p; p = p->inext) if (p->hash == h && p->len == len && !(p->h.flags & (SF_BIG | SF_BIGNEG | SF_SYMBOL)) && !memcmp(p->s, s, (size_t)len * 2)) return p;
+    return 0;
+}
 jstr *js_intern(JS *J, jstr *s) {
-    if (s->h.flags & SF_INTERN) return s;
+    if (!s || s->h.flags & SF_INTERN) return s;
     if (!s->hash) s->hash = hash16(s->s, s->len);
     if (J->icount * 2 >= J->icap) {
         uint32_t nc = J->icap ? J->icap * 2 : 1024;
@@ -414,6 +421,7 @@ int js_put_index(JS *J, jobj *o, uint32_t i, jv v) {
     if (o->cls == C_ARRAY && !o->host && !o->oflags) { int r = arr_set(J, o, i, v); if (r == 1) return 0; }
     return js_put(J, o, js_str_from_index(J, i), v);
 }
+int js_add_fresh(JS *J, jobj *o, jstr *key, jv v, uint8_t flags) { return add_prop(J, o, key, v, flags) ? 0 : js_throw(J, -1, "out of memory"); }
 int js_define(JS *J, jobj *o, jstr *key, jv v, uint8_t flags) {
     prop *p = js_find_own(o, key);
     if (p) { p->val = v; p->flags = flags; return 0; }
@@ -461,6 +469,12 @@ void js_pop(JS *J, int n) { J->sp -= n; }
 
 int js_throw(JS *J, int errtype, const char *fmt, ...) {
     char buf[200]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    static int log = -1; if (log < 0) log = getenv("PARALLAX_THROWLOG") != 0;
+    if (log) {
+        char at[121] = ""; jobj *f = J->fenv ? (jobj *)J->fenv->hdata : 0;
+        if (f && f->code && f->code->src && f->code->pos < f->code->src->len) { uint32_t i = 0; for (uint32_t k = f->code->pos; k < f->code->src->len && i < 120; k++) { uint16_t c = f->code->src->s[k]; at[i++] = c >= 32 && c < 127 ? (char)c : ' '; } at[i] = 0; }
+        fprintf(stderr, "[throw] %s  @ %s\n", buf, at);
+    }
     jobj *proto = errtype >= 0 && errtype < 6 ? J->errproto_t[errtype] : J->errproto;
     jobj *e = js_obj_new(J, proto, C_ERROR);
     if (e) add_prop(J, e, J->a_message, jv_fromstr(js_str_utf8(J, buf, (uint32_t)strlen(buf))), PF_DONTENUM);
@@ -546,8 +560,16 @@ jstr *js_num_to_str(JS *J, double d) {
     if (isinf(d)) return js_intern_cstr(J, d < 0 ? "-Infinity" : "Infinity");
     if (d >= 0 && d < 10 && d == (double)(int)d) return J->digits[(int)d];
     char out[64]; int neg = d < 0; if (neg) d = -d;
+    if (d < 9007199254740992.0 && d == (double)(uint64_t)d) {
+        uint64_t u = (uint64_t)d; char t[24]; int n = 0, o = 0;
+        while (u) { t[n++] = (char)('0' + u % 10); u /= 10; }
+        if (neg) out[o++] = '-';
+        while (n) out[o++] = t[--n];
+        out[o] = 0;
+        return js_intern_cstr(J, out);
+    }
     char e[40]; int k = 0, exp10 = 0;
-    for (int prec = 1; prec <= 17; prec++) {
+    for (int prec = d < 2.3e-308 ? 1 : 15; prec <= 17; prec++) {
         snprintf(e, sizeof e, "%.*e", prec - 1, d);
         if (strtod(e, 0) == d || prec == 17) {
             char *x = strchr(e, 'e'); exp10 = atoi(x + 1);
@@ -701,7 +723,20 @@ void js_gc(JS *J) {
     J->gc_threshold = J->gc_stress ? 0 : (J->heap_bytes * 2 > JS_GC_MIN ? J->heap_bytes * 2 : JS_GC_MIN);
     (void)live; J->gc_pressure = 0;
 }
-void js_gc_safepoint(JS *J) { if (J->heap_bytes + J->gc_pressure > J->gc_threshold) js_gc(J); }
+#define MEM_RESERVE (8u << 20)
+int js_memory_short(JS *J, size_t need) {
+    if (plat_mem_available() >= MEM_RESERVE + need) return 0;
+    js_gc(J);
+    return plat_mem_available() < MEM_RESERVE + need;
+}
+void js_gc_safepoint(JS *J) {
+    if (J->heap_bytes + J->gc_pressure > J->gc_threshold) js_gc(J);
+    if (J->heap_bytes < J->mem_next) return;
+    J->mem_next = J->heap_bytes + (1u << 20);
+    if (plat_mem_available() >= MEM_RESERVE) return;
+    js_gc(J);
+    if (plat_mem_available() < MEM_RESERVE && J->ops_limit) { J->no_memory = 1; J->ops = J->ops_limit; J->mem_next = 0; }
+}
 
 JS *js_new(void) {
     JS *J = calloc(1, sizeof(JS));
@@ -710,7 +745,7 @@ JS *js_new(void) {
     size_t n = (1u << 16) + 4096;
     J->stack = mem_region(MEM_JS, n * sizeof(jv));
     if (!J->stack) { free(J); return 0; }
-    J->sp = J->stack; J->stack_end = J->stack + n - 64;
+    J->sp = J->stack; J->stack_end = J->stack + n - 64; J->main_stack = J->stack; J->main_stack_len = n;
     arena_init(&J->ast, MEM_JS, 64 * 1024);
     J->exc = J->retval = J->this_v = J->compl_v = JV_UNDEF;
     #define ATOM(f, s) do { J->f = js_intern_cstr(J, s); J->f->h.flags |= SF_PERM; } while (0)
@@ -755,10 +790,11 @@ void js_free(JS *J) {
     }
     mem_track(MEM_JS, -(ptrdiff_t)J->heap_bytes);
     free(J->itab); arena_free(&J->ast);
-    mem_region_free(MEM_JS, J->stack, (size_t)(J->stack_end + 64 - J->stack) * sizeof(jv));
+    mem_region_free(MEM_JS, J->main_stack, J->main_stack_len * sizeof(jv));
     free(J);
 }
 size_t js_heap_bytes(const JS *J) { return J->heap_bytes; }
+size_t js_ast_bytes(const JS *J) { size_t n = 0; for (const arena_chunk *c = J->ast.head; c; c = c->next) n += c->size; return n; }
 int js_to_cstr(JS *J, jv v, char *buf, uint32_t cap) {
     jstr *s; if (js_to_string(J, v, &s)) return 0;
     uint32_t n = js_str_to_utf8(s, buf, cap ? cap - 1 : 0);

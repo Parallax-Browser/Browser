@@ -76,12 +76,31 @@ static const char *const alias[][2] = { { "inline-size", "width" }, { "block-siz
     { "inset-inline-start", "left" }, { "inset-inline-end", "right" }, { "inset-block-start", "top" }, { "inset-block-end", "bottom" },
     { "border-inline-start", "border-left" }, { "border-inline-end", "border-right" }, { "border-block-start", "border-top" }, { "border-block-end", "border-bottom" },
     { "word-wrap", "overflow-wrap" }, { "-webkit-background-clip", "background-clip" }, { "text-decoration-line", "text-decoration" }, { "-webkit-text-decoration", "text-decoration" }, { "-webkit-text-decoration-color", "text-decoration-color" }, { "-o-object-fit", "object-fit" }, { "-moz-appearance", "appearance" }, { "-moz-animation", "animation" }, { "grid-gap", "gap" }, { "grid-row-gap", "row-gap" }, { "grid-column-gap", "column-gap" }, { "overflow-x", "overflow" }, { "overflow-y", "overflow" }, { 0, 0 } };
+#define PH_CAP 1024
+static struct { const char *name; int16_t id; } ph[PH_CAP];
+static int ph_ready;
+static uint32_t ph_hash(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h ^ h >> 16; }
+static void ph_add(const char *name, int id) {
+    uint32_t k = ph_hash(name) & (PH_CAP - 1);
+    while (ph[k].name) { if (!strcmp(ph[k].name, name)) return; k = (k + 1) & (PH_CAP - 1); }
+    ph[k].name = name; ph[k].id = (int16_t)id;
+}
+static int ph_linear(const char *b) {
+    for (int i = 0; i < P__COUNT; i++) if (prop_info[i].name && prop_info[i].name[0] && !strcmp(prop_info[i].name, b)) return i;
+    for (int i = 0; ignored[i]; i++) if (!strcmp(ignored[i], b)) return P_IGNORED;
+    return -1;
+}
+static void ph_init(void) {
+    for (int i = 0; alias[i][0]; i++) ph_add(alias[i][0], ph_linear(alias[i][1]));
+    for (int i = 0; i < P__COUNT; i++) if (prop_info[i].name && prop_info[i].name[0]) ph_add(prop_info[i].name, i);
+    for (int i = 0; ignored[i]; i++) ph_add(ignored[i], P_IGNORED);
+    ph_ready = 1;
+}
 int prop_lookup(const char *name) {
     char b[48]; size_t n = strlen(name); if (n >= sizeof b) return -1;
     for (size_t i = 0; i <= n; i++) b[i] = (char)tolower((unsigned char)name[i]);
     if (!strncmp(b, "-webkit-", 8) && (!strncmp(b + 8, "flex", 4) || !strncmp(b + 8, "box-sizing", 10) || !strncmp(b + 8, "transform", 9) || !strncmp(b + 8, "justify", 7) || !strncmp(b + 8, "align", 5) || !strncmp(b + 8, "order", 5) || !strncmp(b + 8, "mask", 4) || !strncmp(b + 8, "line-clamp", 10) || !strncmp(b + 8, "box-shadow", 10) || !strncmp(b + 8, "border-radius", 13) || !strncmp(b + 8, "clip-path", 9) || !strncmp(b + 8, "animation", 9) || !strcmp(b + 8, "appearance"))) memmove(b, b + 8, strlen(b + 8) + 1);
-    for (int i = 0; alias[i][0]; i++) if (!strcmp(alias[i][0], b)) { strcpy(b, alias[i][1]); break; }
-    for (int i = 0; i < P__COUNT; i++) if (prop_info[i].name && prop_info[i].name[0] && !strcmp(prop_info[i].name, b)) return i;
-    for (int i = 0; ignored[i]; i++) if (!strcmp(ignored[i], b)) return P_IGNORED;
+    if (!ph_ready) ph_init();
+    for (uint32_t k = ph_hash(b) & (PH_CAP - 1); ph[k].name; k = (k + 1) & (PH_CAP - 1)) if (!strcmp(ph[k].name, b)) return ph[k].id;
     return -1;
 }

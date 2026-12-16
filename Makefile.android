@@ -1,0 +1,24 @@
+ANDROID_HOME ?= $(HOME)/android-sdk
+NDK ?= $(lastword $(sort $(wildcard $(ANDROID_HOME)/ndk/*)))
+API ?= 28
+TOOL := $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin
+CC := $(TOOL)/aarch64-linux-android$(API)-clang
+CACERT ?= /etc/ssl/certs/ca-certificates.crt
+BUILD := build/android
+DEFS := -DDISABLE_GPU -DDISABLE_NODE -D__ANDROID_PORT__ -D_GNU_SOURCE -DPLAT_CA_EMBEDDED -DCO_STACK="(1024u<<10)" $(JITFLAG)
+CFLAGS := -std=gnu11 -O2 -fPIC -fwrapv $(DEFS) -Iplatform/android/compat -Ithird_party/mbedtls/include -Ithird_party/miniav/include -Ithird_party/miniav/src \
+	-ffunction-sections -fdata-sections -w $(EXTRA)
+ENGINE := $(filter %.c,$(shell sed -n 's/^SRC = //p' Makefile))
+MBEDTLS := $(wildcard third_party/mbedtls/library/*.c)
+SRC := platform/tls_mbedtls.c media/media.c media/media_native.c media/media_noffmpeg.c media/mse.c third_party/miniav/src/m264.c third_party/miniav/src/maac.c third_party/miniav/src/mmp4.c third_party/miniav/src/cabac.c third_party/miniav/src/cabac_tables.c third_party/pdmp3/pdmp3_core.c third_party/miniav/android/hwdec.c $(ENGINE) tools/android/plx_jni.c platform/android/ctx.c $(MBEDTLS)
+OBJ := $(SRC:%.c=$(BUILD)/%.o) $(BUILD)/context.o $(BUILD)/cacert.o
+lib: $(BUILD)/libparallax.so
+$(BUILD)/libparallax.so: $(OBJ)
+	$(CC) -shared -o $@ $(OBJ) -llog -landroid -lmediandk -laaudio -ljnigraphics -lm -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup -Wl,--gc-sections -Wl,-z,max-page-size=16384
+$(BUILD)/%.o: %.c ; @mkdir -p $(dir $@) && $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+$(BUILD)/context.o: platform/android/context.S ; @mkdir -p $(BUILD) && $(CC) -c $< -o $@
+$(BUILD)/cacert.c: $(CACERT) platform/wii/gen_cacert.py ; @mkdir -p $(BUILD) && python3 -I platform/wii/gen_cacert.py $(CACERT) > $@
+$(BUILD)/cacert.o: $(BUILD)/cacert.c ; $(CC) $(CFLAGS) -c $< -o $@
+clean: ; rm -rf $(BUILD)
+-include $(OBJ:.o=.d)
+.PHONY: clean lib

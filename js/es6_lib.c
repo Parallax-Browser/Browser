@@ -347,7 +347,14 @@ static void enqueue_reaction(JS *J, jv handler, jv next, int state, jv value) {
 static void fulfil(JS *J, jobj *p, int state, jv v) {
     p->el[0] = jv_num(state); p->el[1] = v;
     jv r = p->el[2]; p->el[2] = JV_UNDEF;
-    if (!jv_isobj(r)) return;
+    if (!jv_isobj(r)) {
+        if (state == PS_REJECTED && J->unhandled_hook && p->ecount < 4) {
+            jstr *k = js_intern_cstr(J, "*rejq*"); jv q;
+            if (js_get(J, J->keep, k, &q) || !jv_isobj(q)) { jobj *a = js_array_new(J, 0); if (!a) return; q = jv_fromobj(a); js_define(J, J->keep, k, q, 0); }
+            js_put_index(J, jv_obj(q), jv_obj(q)->alen, jv_fromobj(p));
+        }
+        return;
+    }
     jv *b = J->sp; js_push(J, r);
     jobj *l = jv_obj(r);
     for (uint32_t i = 0; i + 2 < l->alen; i += 3) {
@@ -417,7 +424,7 @@ NATIVE(reaction_job) {
 }
 static void react(JS *J, jobj *p, jv onf, jv onr, jv next) {
     int st = el_num(p, 0);
-    if (st == PS_FULFILLED || st == PS_REJECTED) { enqueue_reaction(J, st == PS_FULFILLED ? onf : onr, next, st, p->el[1]); return; }
+    if (st == PS_FULFILLED || st == PS_REJECTED) { if (st == PS_REJECTED && p->ecount < 4) el_set(J, p, 3, JV_TRUE); enqueue_reaction(J, st == PS_FULFILLED ? onf : onr, next, st, p->el[1]); return; }
     if (!jv_isobj(p->el[2])) { jobj *l = js_array_new(J, 0); if (!l) return; p->el[2] = jv_fromobj(l); }
     jobj *l = jv_obj(p->el[2]); uint32_t n = l->alen;
     js_put_index(J, l, n, onf); js_put_index(J, l, n + 1, onr); js_put_index(J, l, n + 2, next);
@@ -1420,6 +1427,11 @@ static jobj *view_new(JS *J, jobj *proto, int cls, jobj *buf, int kind, uint32_t
     if (v) { PUSHO(v); if (el_set(J, v, 0, jv_fromobj(buf)) || el_set(J, v, 1, jv_num(kind)) || el_set(J, v, 2, jv_num(off)) || el_set(J, v, 3, jv_num(len))) v = 0; else if (cls == C_TYPED) v->host = &ta_host; }
     J->sp = b; return v;
 }
+static void typed_copy(uint8_t *dst, int kind, const jobj *src, uint32_t len) {
+    int sk = el_num(src, 1); const uint8_t *sp = view_base(src);
+    if (sk == kind || (ta_size[sk] == 1 && ta_size[kind] == 1 && kind != TA_U8C)) { memmove(dst, sp, (size_t)len * ta_size[kind]); return; }
+    for (uint32_t i = 0; i < len; i++) ta_write(dst + (size_t)i * ta_size[kind], kind, ta_read(sp + (size_t)i * ta_size[sk], sk, TA_HOST), TA_HOST);
+}
 NATIVE(typed_ctor) {
     (void)self; int kind = (int)jv_dbl(jv_obj(J->callee)->prim);
     if (!J->constructing) return js_throw(J, 4, "Constructor %s requires 'new'", ta_name[kind]);
@@ -1436,7 +1448,7 @@ NATIVE(typed_ctor) {
     jobj *src = 0; uint32_t len = 0;
     if (jv_isobj(a)) {
         jv m; if (get_method(J, a, J->sym_iterator, &m)) return 1;
-        if (callable(m) && jv_obj(a)->cls != C_TYPED) {
+        if (callable(m) && jv_obj(a)->cls != C_TYPED && !(jv_isobj(m) && jv_obj(m) == J->arr_values_fn && jv_obj(a)->cls == C_ARRAY)) {
             src = js_array_new(J, 0); if (!src) return OOMR(); PUSHO(src);
             collect_t c = { src, 0, JV_UNDEF, JV_UNDEF }; if (js_iterate(J, a, collect_cb, &c)) return 1; len = c.n;
         } else { src = jv_obj(a); if (src->cls == C_TYPED) len = (uint32_t)el_num(src, 3); else if (len_of(J, src, &len)) return 1; }
@@ -1444,7 +1456,8 @@ NATIVE(typed_ctor) {
     if ((uint64_t)len * sz > (1u << 27)) return js_throw(J, 1, "Invalid typed array length");
     jobj *b = buf_new(J, len * sz, proto_of(J, "ArrayBuffer")); if (!b) return 1; PUSHO(b);
     jobj *v = view_new(J, pr, C_TYPED, b, kind, 0, len); if (!v) return OOMR(); PUSHO(v);
-    if (src) for (uint32_t i = 0; i < len; i++) { jv x; double d; if (js_get_index(J, src, i, &x) || js_to_number(J, x, &d)) return 1; ta_write(((abuf *)b->hdata)->d + (size_t)i * sz, kind, d, TA_HOST); }
+    if (src && src->cls == C_TYPED) typed_copy(((abuf *)b->hdata)->d, kind, src, len);
+    else if (src) for (uint32_t i = 0; i < len; i++) { jv x; double d; if (js_get_index(J, src, i, &x) || js_to_number(J, x, &d)) return 1; ta_write(((abuf *)b->hdata)->d + (size_t)i * sz, kind, d, TA_HOST); }
     *ret = jv_fromobj(v); return 0;
 }
 NATIVE(typed_from) {
@@ -1471,6 +1484,7 @@ NATIVE(typed_set) {
     uint32_t len; if (src->cls == C_TYPED) len = (uint32_t)el_num(src, 3); else if (len_of(J, src, &len)) return 1;
     if ((uint64_t)off + len > (uint32_t)el_num(v, 3)) return js_throw(J, 1, "offset is out of bounds");
     int kind = el_num(v, 1);
+    if (src->cls == C_TYPED) { typed_copy(view_base(v) + (size_t)off * ta_size[kind], kind, src, len); *ret = JV_UNDEF; return 0; }
     double *tmp = malloc((size_t)len * sizeof(double) + 8); if (!tmp) return OOMR();
     for (uint32_t i = 0; i < len; i++) { jv x; if (js_get_index(J, src, i, &x) || js_to_number(J, x, &tmp[i])) { free(tmp); return 1; } }
     for (uint32_t i = 0; i < len; i++) ta_write(view_base(v) + (size_t)(off + i) * ta_size[kind], kind, tmp[i], TA_HOST);
@@ -1697,10 +1711,36 @@ jv js_new_u8clamped(JS *J, uint32_t n, uint8_t **data) {
     js_pop(J, 1); if (!v) return JV_UNDEF;
     *data = ((abuf *)b->hdata)->d; return jv_fromobj(v);
 }
+jv js_new_u8(JS *J, uint32_t n, uint8_t **data) {
+    jobj *b = buf_new(J, n, proto_of(J, "ArrayBuffer")); if (!b) return JV_UNDEF;
+    js_push(J, jv_fromobj(b));
+    jobj *v = view_new(J, proto_of(J, "Uint8Array"), C_TYPED, b, 1, 0, n);
+    js_pop(J, 1); if (!v) return JV_UNDEF;
+    *data = ((abuf *)b->hdata)->d; return jv_fromobj(v);
+}
 uint8_t *js_typed_bytes(jv v, uint32_t *n) {
     static const uint8_t size[TA_N] = { 1, 1, 1, 2, 2, 4, 4, 4, 8 };
     if (!jv_isobj(v) || jv_obj(v)->cls != C_TYPED || jv_obj(v)->ecount < 4) return 0;
     jobj *o = jv_obj(v); int kind = (int)el_num(o, 1); uint32_t off = (uint32_t)el_num(o, 2), len = (uint32_t)el_num(o, 3);
     abuf *b = jv_obj(o->el[0])->hdata; if (kind < 0 || kind >= TA_N || off > b->len || (size_t)len * size[kind] > b->len - off) return 0;
     *n = len * size[kind]; return b->d + off;
+}
+
+void js_promise_flush_unhandled(JS *J) {
+    static int busy;
+    jv q; jstr *k = js_intern_cstr(J, "*rejq*");
+    if (busy || !J->unhandled_hook || js_get(J, J->keep, k, &q) || !jv_isobj(q)) return;
+    jobj *a = jv_obj(q); if (!a->alen) return;
+    busy = 1;
+    js_define(J, J->keep, k, JV_UNDEF, 0);
+    jv *b = J->sp; js_push(J, q);
+    for (uint32_t i = 0; i < a->alen && !J->halted; i++) {
+        jv pv; js_get_index(J, a, i, &pv);
+        if (!jv_isobj(pv)) continue;
+        jobj *p = jv_obj(pv);
+        if (p->ecount >= 4) continue;
+        el_set(J, p, 3, JV_TRUE);
+        J->unhandled_hook(J, pv, p->el[1]);
+    }
+    J->sp = b; busy = 0;
 }

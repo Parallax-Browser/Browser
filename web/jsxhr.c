@@ -1,4 +1,5 @@
 #include "jsdom.h"
+#include "../js/es3_int.h"
 #include "../dom/xml.h"
 #include "../platform/platform.h"
 #include <stdio.h>
@@ -83,31 +84,61 @@ static char *request_body(jsctx *X, jobj *o, uint32_t *len) {
     if (n > (64u << 20)) return 0;
     char *b = malloc(n + 1); if (!b) return 0; memcpy(b, p, n); b[n] = 0; *len = (uint32_t)n; return b;
 }
+static int xhr_user_defined(jsctx *X, jobj *o) {
+    char *t = jsx_tostr(X, get(X, o, "_override"), 0); int r = t && strstr(t, "x-user-defined") != 0; free(t); return r;
+}
+static int xhr_has_progress(jsctx *X, jobj *o) {
+    if (js_typeof_is_callable(get(X, o, "onprogress"))) return 1;
+    jv l = get(X, o, "_lprogress"); return jv_isobj(l) && jv_obj(l)->alen > 0;
+}
+static char *xhr_headers(jsctx *X, jobj *o, const char *method, const char *h) {
+    size_t n = strlen(h); char *r = malloc(n + 40); if (!r) return 0; memcpy(r, h, n + 1);
+    int has_range = 0; for (const char *l = h; l && *l; l = strstr(l, "\r\n"), l = l ? l + 2 : 0) if (!strncasecmp(l, "range:", 6)) has_range = 1;
+    if (method && !strcmp(method, "GET") && !has_range && xhr_user_defined(X, o) && xhr_has_progress(X, o)) strcpy(r + n, "Range: bytes=0-65535\r\n");
+    return r;
+}
 void *jsx_xhr_begin(jsctx *X, jobj *o, int seq) {
     double cur = 0; js_to_number(X->J, get(X, o, "_seq"), &cur); if ((int)cur != seq) return 0;
-    char *m = jsx_tostr(X, get(X, o, "_method"), 0), *u = jsx_tostr(X, get(X, o, "_url"), 0), *h = jsx_tostr(X, get(X, o, "_headers"), 0);
+    char *m = jsx_tostr(X, get(X, o, "_method"), 0), *u = jsx_tostr(X, get(X, o, "_url"), 0), *h0 = jsx_tostr(X, get(X, o, "_headers"), 0), *h = h0 ? xhr_headers(X, o, m, h0) : 0; free(h0);
     uint32_t blen = 0; char *body = request_body(X, o, &blen);
     void *job = m && u && h && body ? page_xhr_begin(X->pg, m, u, h, body, blen, js_to_boolean(get(X, o, "withCredentials"))) : 0;
     free(m); free(u); free(h); free(body); return job;
 }
 void jsx_xhr_perform(jsctx *X, jobj *o, int seq, void *job) {
     double cur = 0; js_to_number(X->J, get(X, o, "_seq"), &cur); if ((int)cur != seq) { if (job) page_xhr_drop(job); return; }
-    char *m = jsx_tostr(X, get(X, o, "_method"), 0), *u = jsx_tostr(X, get(X, o, "_url"), 0), *h = jsx_tostr(X, get(X, o, "_headers"), 0);
+    char *m = jsx_tostr(X, get(X, o, "_method"), 0), *u = jsx_tostr(X, get(X, o, "_url"), 0), *h0 = jsx_tostr(X, get(X, o, "_headers"), 0), *h = h0 ? xhr_headers(X, o, m, h0) : 0; free(h0);
     uint32_t blen = 0; char *body = request_body(X, o, &blen);
     strbuf rh, data; strbuf_init(&rh, MEM_NET); strbuf_init(&data, MEM_NET); int status = 0;
     char *rt = jsx_tostr(X, get(X, o, "responseType"), 0); int binary = rt && (!strcmp(rt, "arraybuffer") || !strcmp(rt, "blob")), typed = binary || (rt && (!strcmp(rt, "json") || !strcmp(rt, "document"))); free(rt);
-    page_xhr_raw(X->pg, binary);
+    int xud = xhr_user_defined(X, o); page_xhr_raw(X->pg, binary || xud);
+    uint64_t xt0 = plat_now_ms();
     int ok = job ? page_xhr_take(X->pg, job, &status, &rh, &data) : m && u && h && body && page_xhr(X->pg, m, u, h, body, blen, js_to_boolean(get(X, o, "withCredentials")), &status, &rh, &data);
+    uint64_t xt1 = plat_now_ms();
     if (ok) {
         hidden(X, o, "_resp", xs(X, strbuf_cstr(&rh))); put(X, o, "status", jv_num(status));
         put(X, o, "statusText", xs(X, status == 200 ? "OK" : status == 201 ? "Created" : status == 204 ? "No Content" : status == 404 ? "Not Found" : status == 403 ? "Forbidden" : status == 500 ? "Internal Server Error" : ""));
         state(X, o, 2); state(X, o, 3);
-        jstr *s = js_str_utf8(X->J, strbuf_cstr(&data), data.len); put(X, o, "responseText", s ? jv_fromstr(s) : JV_UNDEF); put(X, o, "response", s ? jv_fromstr(s) : JV_UNDEF);
+        jstr *s; int bin_done = 0;
+        if (binary && !xud) {
+            const uint8_t *b = (const uint8_t *)strbuf_cstr(&data); uint32_t cnt = 0;
+            for (uint32_t i = 0; i < data.len; i++) if ((b[i] & 0xc0) != 0x80) cnt++;
+            uint8_t *dst = 0; jv u = js_new_u8(X->J, cnt, &dst);
+            if (u != JV_UNDEF && dst) {
+                uint32_t k = 0;
+                for (uint32_t i = 0; i < data.len && k < cnt; i++) { if (b[i] < 0x80) dst[k++] = b[i]; else if (i + 1 < data.len) { dst[k++] = (uint8_t)(((b[i] & 3) << 6) | (b[i + 1] & 63)); i++; } }
+                hidden(X, o, "_bin", u); bin_done = 1;
+            }
+        }
+        if (bin_done) s = 0; else if (xud) { strbuf u8; strbuf_init(&u8, MEM_JS); const uint8_t *b = (const uint8_t *)strbuf_cstr(&data); for (uint32_t i = 0; i < data.len; i++) { if (b[i] < 0x80) strbuf_append(&u8, (const char *)b + i, 1); else if (i + 1 < data.len) { uint32_t cp = 0xf700u + (((uint32_t)(b[i] & 0x1f) << 6) | (b[i + 1] & 0x3f)); i++; char e[3] = { (char)(0xe0 | cp >> 12), (char)(0x80 | (cp >> 6 & 63)), (char)(0x80 | (cp & 63)) }; strbuf_append(&u8, e, 3); } } s = js_str_utf8(X->J, strbuf_cstr(&u8), u8.len); strbuf_free(&u8); }
+        else s = js_str_utf8(X->J, strbuf_cstr(&data), data.len); put(X, o, "responseText", s ? jv_fromstr(s) : JV_UNDEF); put(X, o, "response", s ? jv_fromstr(s) : JV_UNDEF);
         jobj *xo = is_xml_type(strbuf_cstr(&rh)) ? xml_document(X, strbuf_cstr(&data), data.len) : 0;
         put(X, o, "responseXML", xo ? jv_fromobj(xo) : JV_NULL);
         if (typed) { jv fn = get(X, X->J->global, "__xhrResponse"), arg = jv_fromobj(o), r; if (fn != JV_UNDEF) js_call(X->J, fn, JV_UNDEF, 1, &arg, &r); }
-        state(X, o, 4); handler(X, o, "onload");
-    } else { state(X, o, 4); handler(X, o, "onerror"); }
+        uint64_t xt2 = plat_now_ms(); handler(X, o, "onprogress"); { double now = 0; js_to_number(X->J, get(X, o, "_seq"), &now); if ((int)now != seq) goto finish; }
+        uint64_t xt3 = plat_now_ms(); state(X, o, 4); handler(X, o, "onload"); handler(X, o, "onloadend");
+        if (getenv("PARALLAX_TIMING") && plat_now_ms() - xt0 >= 25) fprintf(stderr, "[xhr] take %u ms, body %u ms, onprogress %u ms, onload %u ms, %u bytes\n", (unsigned)(xt1 - xt0), (unsigned)(xt2 - xt1), (unsigned)(xt3 - xt2), (unsigned)(plat_now_ms() - xt3), (unsigned)data.len);
+    } else { state(X, o, 4); handler(X, o, "onerror"); handler(X, o, "onloadend"); }
+finish:
     strbuf_free(&rh); strbuf_free(&data); free(m); free(u); free(h); free(body);
 }
 M(x_send) {
@@ -117,7 +148,7 @@ M(x_send) {
     if (js_to_boolean(get(X, o, "_async"))) jsx_queue_xhr(X, o, (int)seq); else jsx_xhr_perform(X, o, (int)seq, 0);
     return 0;
 }
-M(x_abort) { BEGIN; double seq = 0; js_to_number(J, get(X, o, "_seq"), &seq); hidden(X, o, "_seq", jv_num(seq + 1)); put(X, o, "readyState", jv_num(0)); put(X, o, "status", jv_num(0)); return 0; }
+M(x_abort) { BEGIN; double seq = 0; js_to_number(J, get(X, o, "_seq"), &seq); int active = jv_isnum(get(X, o, "readyState")) && jv_dbl(get(X, o, "readyState")) != 0 && jv_dbl(get(X, o, "readyState")) != 4; hidden(X, o, "_seq", jv_num(seq + 1)); put(X, o, "readyState", jv_num(0)); put(X, o, "status", jv_num(0)); if (active) { state(X, o, 4); put(X, o, "readyState", jv_num(0)); handler(X, o, "onabort"); handler(X, o, "onloadend"); } return 0; }
 M(x_getAllResponseHeaders) { BEGIN; *ret = get(X, o, "_resp"); if (*ret == JV_UNDEF) *ret = xs(X, ""); return 0; }
 M(x_getResponseHeader) {
     BEGIN; char *k = jsx_tostr(X, ARG(0), 0), *all = jsx_tostr(X, get(X, o, "_resp"), 0); *ret = JV_NULL;
@@ -125,6 +156,7 @@ M(x_getResponseHeader) {
     free(k); free(all); return 0;
 }
 M(x_noop) { BEGIN; (void)o; return 0; }
+M(x_overrideMimeType) { BEGIN; hidden(X, o, "_override", ARG(0)); return 0; }
 M(x_ctor) {
     jsctx *X = (jsctx *)J->user; (void)self; (void)argc; (void)argv;
     jobj *o = js_obj_new(J, X->proto_xhr, C_OBJECT); if (!o) return 0; *ret = jv_fromobj(o);
@@ -134,7 +166,7 @@ M(x_ctor) {
 void jsx_init_xhr(jsctx *X, jobj *global) {
     JS *J = X->J; X->proto_xhr = js_obj_new(J, J->objproto, C_OBJECT); if (!X->proto_xhr) return;
     static const struct { const char *n; int (*f)(JS *, jv, int, jv *, jv *); int a; } m[] = { { "open", x_open, 3 }, { "setRequestHeader", x_setRequestHeader, 2 }, { "send", x_send, 1 }, { "abort", x_abort, 0 },
-        { "getAllResponseHeaders", x_getAllResponseHeaders, 0 }, { "getResponseHeader", x_getResponseHeader, 1 }, { "overrideMimeType", x_noop, 1 },
+        { "getAllResponseHeaders", x_getAllResponseHeaders, 0 }, { "getResponseHeader", x_getResponseHeader, 1 }, { "overrideMimeType", x_overrideMimeType, 1 },
         { "addEventListener", x_addEventListener, 2 }, { "removeEventListener", x_removeEventListener, 2 } };
     for (size_t i = 0; i < sizeof m / sizeof *m; i++) js_define_native(J, X->proto_xhr, m[i].n, m[i].f, m[i].a);
     jobj *pc = js_define_native(J, global, "DOMParser", x_parser_ctor, 0); if (pc) pc->ext = 1;

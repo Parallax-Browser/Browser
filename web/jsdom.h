@@ -7,19 +7,21 @@
 typedef struct { uint32_t node; jstr *type; jv fn; int capture; int ie; int once, passive; jv signal; } jlisten;
 typedef struct { int id; double due; double interval; jv fn; jstr *code; int dead; int raf; uint32_t img; int xhr; uint32_t script; void *job; } jtimer;
 
+#define JSX_NIFACE 96
 typedef struct jsctx {
     page *pg; JS *J; dom_document *d;
     jobj **wrap; uint32_t nwrap;
+    int builtins_marked; int node_fd, node_pid; char *node_buf; size_t node_len, node_cap;
     jobj *proto_node, *proto_list, *proto_style, *proto_event, *proto_xhr, *proto_tokens, *proto_storage, *proto_canvas2d;
     uint32_t ce_seen; int ce_sync;
     int geo_obs, geo_pending, scroll_dirty;
     int motion;
-    vec muts; vec named; uint32_t named_ver; int named_ok; int script_seq; int in_passive;
+    struct lcache { int kind; uint32_t root; uint32_t ver; char name[64]; vec v; int used; } lc[4]; unsigned lc_next; vec muts; vec named; uint32_t named_ver; int named_ok; int script_seq; int in_passive;
     int key_ch;
     vec unrefl;
     vec files;
     vec newscripts;
-    jobj *iface[32];
+    jobj *iface[JSX_NIFACE];
     jobj *window, *document, *location, *navigator, *history, *screen;
     vec listeners, timers; int next_timer; double now_ms;
     strbuf wbuf; int in_script; uint32_t cur_script;
@@ -33,9 +35,10 @@ typedef struct jsctx {
     vec origs;
     jstr **atoms; uint32_t natoms;
     jstr *wk[16];
-    struct { jstr *key; int code; } *hash; uint32_t hcap;
+    struct { jstr *key; int code; uint32_t unrefl; } *hash; uint32_t hcap;
 } jsctx;
 
+typedef struct { jstr *key; uint32_t atom, next; char tag[12]; } jsx_unrefl;
 jsctx *jsx_new(page *p);
 int jsx_animating(const jsctx *X);
 void   jsx_free(jsctx *X);
@@ -61,6 +64,7 @@ uint32_t jsx_node_of(jsctx *X, jv v);
 void jsx_init_window(jsctx *X);
 void jsx_init_html5(jsctx *X);
 jv   jsx_classlist(jsctx *X, uint32_t node);
+int  jsx_err_dom(JS *J, const char *name);
 jv   jsx_dataset(jsctx *X, uint32_t node);
 void jsx_ce_flush(jsctx *X);
 void jsx_geometry(jsctx *X);
@@ -69,6 +73,7 @@ void page_motion_arm(struct page *p);
 void jsx_unreflect(jsctx *X, jstr *key, const char *tag);
 int  jsx_insert_node(jsctx *X, uint32_t parent, uint32_t child, uint32_t before);
 void jsx_fire_popstate(jsctx *X, const char *state_json);
+void jsx_fire_resize(jsctx *X);
 void jsx_define_value(jsctx *X, jobj *nat);
 void jsx_message(jsctx *X, const char *json, const char *origin, uint32_t node);
 void jsx_fire_hashchange(jsctx *X, const char *old_url, const char *new_url);

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "jsdom.h"
+static void slow_note(const char *what, uint64_t t0);
 #include "../net/url.h"
 #include "../platform/platform.h"
 #include "../parse/tree.h"
@@ -10,6 +11,15 @@
 #include <ctype.h>
 #include <math.h>
 #include <sys/random.h>
+#if !defined(GEKKO) && !defined(__wii__) && !defined(DISABLE_NODE) && (defined(__linux__) || defined(__APPLE__))
+#define NODE_MODE 1
+#include <signal.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+#endif
 #define ARG(i) ((i) < argc ? argv[i] : JV_UNDEF)
 #define M(name) static int name(JS *J, jv self, int argc, jv *argv, jv *ret)
 #define BEGIN jsctx *X = (jsctx *)J->user; (void)X; (void)self; (void)argc; (void)argv; (void)ret
@@ -61,6 +71,15 @@ void jsx_geometry(jsctx *X) {
     if (js_call(J, cb, JV_UNDEF, 0, 0, &r)) { report(X, "observer"); J->exc = JV_UNDEF; }
     J->sp = J->stack;
 }
+static int is_js_script(dom_document *d, uint32_t n);
+static int js_mime(const char *t, int strip) {
+    static const char *const known[] = { "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript" };
+    char b[64]; if (strip) while (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\f' || *t == '\r') t++;
+    size_t n = strcspn(t, ";"); if (strip) while (n && strchr(" \t\n\f\r", t[n - 1])) n--;
+    if (n >= sizeof b) return 0; memcpy(b, t, n); b[n] = 0;
+    for (size_t k = 0; k < sizeof known / sizeof *known; k++) if (!strcasecmp(b, known[k])) return 1;
+    return 0;
+}
 static void deliver_mutations(jsctx *X) {
     JS *J = X->J;
     for (int round = 0; round < 4 && X->muts.len; round++) {
@@ -78,13 +97,24 @@ M(n_utf8) {
     BEGIN; const uint8_t *d; size_t n; strbuf o; strbuf_init(&o, MEM_JS); if (js_get_bytes(J, ARG(0), &d, &n) && n < (1u << 28)) charset_decode_page(d, (uint32_t)n, "utf-8", &o, 0);
     jstr *r = js_str_utf8(J, strbuf_cstr(&o), o.len); strbuf_free(&o); *ret = r ? jv_fromstr(r) : JV_UNDEF; return 0;
 }
+M(n_encname) {
+    BEGIN; char *l = jsx_tostr(X, ARG(0), 0); if (!l) return 1; const char *nm = charset_name(l); free(l);
+    *ret = nm ? jvs(X, nm) : JV_NULL; return 0;
+}
+M(n_decode) {
+    BEGIN; const uint8_t *d; size_t n; char name[32]; if (!js_get_bytes(J, ARG(0), &d, &n) || n >= (1u << 28) || !js_to_cstr(J, ARG(1), name, sizeof name)) return 0;
+    strbuf o; strbuf_init(&o, MEM_JS); int err = 0; uint32_t used = charset_decode_as(d, (uint32_t)n, name, js_to_boolean(ARG(2)), &o, &err);
+    jstr *r = js_str_utf8(J, strbuf_cstr(&o), o.len); strbuf_free(&o); if (!r) return 1;
+    jobj *a = js_array_new(J, 3); if (!a) return 1; *ret = jv_fromobj(a);
+    js_define_cstr(J, a, "0", jv_fromstr(r), 0); js_define_cstr(J, a, "1", jv_num(used), 0); js_define_cstr(J, a, "2", jv_num(err), 0); return 0;
+}
 M(n_mse) {
     BEGIN; double op = 0, id = 0, a = 0, b = 0; js_to_number(J, ARG(0), &op); js_to_number(J, ARG(1), &id); *ret = jv_num(0);
     if (op == 0) { *ret = jv_num(page_mse_new(X->pg)); return 0; }
     if (op == 8) { char *m = jsx_tostr(X, ARG(1), 0); *ret = jv_num(m && mse_type_supported(m)); free(m); return 0; }
     mse *s = page_mse(X->pg, (int)id); if (!s) return 0; if (argc > 2) js_to_number(J, ARG(2), &a); if (argc > 3 && !jv_isobj(ARG(3))) js_to_number(J, ARG(3), &b);
     if (op == 1) { char *m = jsx_tostr(X, ARG(2), 0); *ret = jv_num(m ? mse_add_buffer(s, m) : -1); free(m); }
-    else if (op == 2) { const uint8_t *d; size_t n; *ret = jv_num(js_get_bytes(J, ARG(3), &d, &n) ? mse_append(s, (int)a, d, n) : -1); }
+    else if (op == 2) { const uint8_t *d; size_t n; uint64_t ma = plat_now_ms(); *ret = jv_num(js_get_bytes(J, ARG(3), &d, &n) ? mse_append(s, (int)a, d, n) : -1); slow_note("mse appendBuffer (native)", ma); }
     else if (op == 3) mse_abort(s, (int)a);
     else if (op == 4) { double c = 0; if (argc > 4) js_to_number(J, ARG(4), &c); mse_remove(s, (int)a, b, c); }
     else if (op == 5) { double r[32]; int n = mse_buffered(s, (int)a, r, 16); jobj *arr = js_array_new(J, (uint32_t)n * 2); if (!arr) return 0; *ret = jv_fromobj(arr); for (int i = 0; i < n * 2; i++) { char k[12]; snprintf(k, sizeof k, "%d", i); js_define_cstr(J, arr, k, jv_num(r[i]), 0); } }
@@ -100,12 +130,25 @@ M(n_observe) {
     if (how == 2 && !X->ce_sync) { X->ce_sync = 1; X->ce_seen = X->muts.len; }
     return 0;
 }
+M(n_pending) { BEGIN; if (!X->muts.len) { *ret = JV_NULL; return 0; } jobj *a = mutation_list(X, 0); if (!a) return 1; uint32_t seen = X->ce_seen; X->muts.len = 0; X->ce_seen = 0; js_define_cstr(J, a, "seen", jv_num(seen), PF_DONTENUM); *ret = jv_fromobj(a); return 0; }
 M(n_deliver) { BEGIN; return js_define(J, J->keep, js_intern_cstr(J, "*mutcb*"), ARG(0), 0); }
 M(n_eventProtos) { BEGIN; return js_define(J, J->keep, js_intern_cstr(J, "*evproto*"), ARG(0), 0); }
 M(n_unreflect) { BEGIN; jstr *k; char tag[24]; if (js_to_string(J, ARG(0), &k) || !js_to_cstr(J, ARG(1), tag, sizeof tag)) return 1; k = js_intern(J, k); jsx_unreflect(X, k, strcmp(tag, "*") ? tag : ""); return 0; }
 M(n_attrNames) { BEGIN; uint32_t n = jsx_node_of(X, ARG(0)); jobj *a = js_array_new(J, 0); if (!a) return 1; *ret = jv_fromobj(a); const char *an, *av; uint32_t k = 0;
     for (uint32_t i = 0; n && dom_attr_at(X->d, n, i, &an, &av); i++) js_put_index(J, a, k++, jvs(X, an)); return 0; }
 M(n_geometry) { BEGIN; return js_define(J, J->keep, js_intern_cstr(J, "*geocb*"), ARG(0), 0); }
+M(n_inert) {
+    BEGIN; uint32_t n = jsx_node_of(X, ARG(0)), p; *ret = JV_FALSE; if (!n) return 0;
+    while ((p = dom_parent(X->d, n))) n = p;
+    if (dom_node_kind(X->d, n) != DOM_DOCUMENT_FRAGMENT) return 0;
+    for (uint32_t i = 0; i < X->d->templates.len; i++) if (((const uint32_t *)X->d->templates.data)[2 * i + 1] == n) { *ret = JV_TRUE; break; }
+    return 0;
+}
+M(n_root) {
+    BEGIN; uint32_t n = jsx_node_of(X, ARG(0)), p; *ret = JV_UNDEF; if (!n) return 0;
+    while ((p = dom_parent(X->d, n))) n = p;
+    jobj *o = jsx_wrap(X, n); if (o) *ret = jv_fromobj(o); return 0;
+}
 M(n_random) { BEGIN; unsigned char b = 0; if (getrandom(&b, 1, 0) != 1) return js_throw(J, -1, "no random source"); *ret = jv_num(b); return 0; }
 M(n_newDocument) { BEGIN; uint32_t n = dom_create_document_node(X->d); if (n && argc && jsx_node_of(X, ARG(0))) page_set_frame_doc(X->pg, n, jsx_node_of(X, ARG(0))); *ret = n ? jv_fromobj(jsx_wrap(X, n)) : JV_NULL; return 0; }
 M(n_currentScript) { BEGIN; *ret = X->in_script && X->cur_script ? jv_fromobj(jsx_wrap(X, X->cur_script)) : JV_NULL; return 0; }
@@ -113,7 +156,7 @@ M(n_attachShadow) { BEGIN; uint32_t h = jsx_node_of(X, ARG(0)); uint32_t f = h ?
 M(n_shadowOf) { BEGIN; uint32_t h = jsx_node_of(X, ARG(0)); uint32_t f = h && X->d->shadows.len ? dom_shadow_root(X->d, h, 0) : 0; *ret = f ? jv_fromobj(jsx_wrap(X, f)) : JV_NULL; return 0; }
 M(n_hit) {
     BEGIN; double x = 0, y = 0; if (js_to_number(J, ARG(0), &x) || js_to_number(J, ARG(1), &y)) return 1; *ret = JV_NULL;
-    if (x >= 0 && y >= 0 && x < 1e7 && y < 1e7) { uint32_t n = page_hit_test(X->pg, (int)x + X->scroll_x, (int)y + X->scroll_y); if (n) *ret = jv_fromobj(jsx_wrap(X, n)); }
+    if (x >= 0 && y >= 0 && x < 1e7 && y < 1e7) { uint32_t n = page_hit_test(X->pg, (int)(x * cs_zoom) + X->scroll_x, (int)(y * cs_zoom) + X->scroll_y); if (n) *ret = jv_fromobj(jsx_wrap(X, n)); }
     return 0;
 }
 M(n_shadowHost) { BEGIN; uint32_t f = jsx_node_of(X, ARG(0)); uint32_t h = f ? dom_shadow_host(X->d, f) : 0; *ret = h ? jv_fromobj(jsx_wrap(X, h)) : JV_NULL; return 0; }
@@ -123,6 +166,7 @@ M(n_post) {
     BEGIN; int where = jv_isobj(ARG(0)) ? 2 : js_to_boolean(ARG(0)) ? 1 : 0; uint32_t node = where == 2 ? jsx_node_of(X, ARG(0)) : 0;
     char *json = jsx_tostr(X, ARG(1), 0), *to = jsx_tostr(X, ARG(2), 0); if (json && to) page_post(X->pg, where, node, json, to); free(json); free(to); return 0;
 }
+M(n_onunhandled) { BEGIN; return js_define(J, J->keep, js_intern_cstr(J, "*unhcb*"), ARG(0), 0); }
 M(n_onmessage) { BEGIN; return js_define(J, J->keep, js_intern_cstr(J, "*msgcb*"), ARG(0), 0); }
 static void run_jobs(jsctx *X);
 void jsx_message(jsctx *X, const char *json, const char *origin, uint32_t node) {
@@ -134,8 +178,8 @@ void jsx_message(jsctx *X, const char *json, const char *origin, uint32_t node) 
 static void init_webapi(jsctx *X) {
     JS *J = X->J; jobj *nat = js_obj_new(J, J->objproto, C_OBJECT); if (!nat) return;
     js_define_cstr(J, J->global, "__native", jv_fromobj(nat), PF_DONTENUM);
-    jsx_define_value(X, nat); js_define_native(J, nat, "framed", n_framed, 0); js_define_native(J, nat, "post", n_post, 3); js_define_native(J, nat, "onmessage", n_onmessage, 1); js_define_native(J, nat, "observe", n_observe, 1); js_define_native(J, nat, "deliver", n_deliver, 1); js_define_native(J, nat, "geometry", n_geometry, 1); js_define_native(J, nat, "eventProtos", n_eventProtos, 1); js_define_native(J, nat, "unreflect", n_unreflect, 2); js_define_native(J, nat, "attrNames", n_attrNames, 1);
-    js_define_native(J, nat, "random", n_random, 0); js_define_native(J, nat, "cssKnown", n_cssKnown, 1); js_define_native(J, nat, "mse", n_mse, 5); js_define_native(J, nat, "utf8", n_utf8, 1); js_define_native(J, nat, "currentScript", n_currentScript, 0); js_define_native(J, nat, "newDocument", n_newDocument, 0); js_define_native(J, nat, "attachShadow", n_attachShadow, 1); js_define_native(J, nat, "shadowOf", n_shadowOf, 1); js_define_native(J, nat, "shadowHost", n_shadowHost, 1); js_define_native(J, nat, "hit", n_hit, 2);
+    jsx_define_value(X, nat); js_define_native(J, nat, "framed", n_framed, 0); js_define_native(J, nat, "post", n_post, 3); js_define_native(J, nat, "onmessage", n_onmessage, 1); js_define_native(J, nat, "onunhandled", n_onunhandled, 1); js_define_native(J, nat, "observe", n_observe, 1); js_define_native(J, nat, "deliver", n_deliver, 1); js_define_native(J, nat, "pending", n_pending, 0); js_define_native(J, nat, "geometry", n_geometry, 1); js_define_native(J, nat, "eventProtos", n_eventProtos, 1); js_define_native(J, nat, "unreflect", n_unreflect, 2); js_define_native(J, nat, "attrNames", n_attrNames, 1);
+    js_define_native(J, nat, "random", n_random, 0); js_define_native(J, nat, "root", n_root, 1); js_define_native(J, nat, "inert", n_inert, 1); js_define_native(J, nat, "cssKnown", n_cssKnown, 1); js_define_native(J, nat, "mse", n_mse, 5); js_define_native(J, nat, "utf8", n_utf8, 1); js_define_native(J, nat, "encname", n_encname, 1); js_define_native(J, nat, "decode", n_decode, 3); js_define_native(J, nat, "currentScript", n_currentScript, 0); js_define_native(J, nat, "newDocument", n_newDocument, 0); js_define_native(J, nat, "attachShadow", n_attachShadow, 1); js_define_native(J, nat, "shadowOf", n_shadowOf, 1); js_define_native(J, nat, "shadowHost", n_shadowHost, 1); js_define_native(J, nat, "hit", n_hit, 2);
     js_define_native(J, J->global, "dispatchEvent", w_dispatchEvent, 1);
     jv r; J->ops = 0;
     if (js_run(J, webapi_js, sizeof webapi_js - 1, &r)) { report(X, "webapi"); J->exc = JV_UNDEF; }
@@ -179,8 +223,16 @@ static int load_module(JS *J, const char *spec, const char *base, char **src, ui
 }
 static void report(jsctx *X, const char *what);
 static void job_error(JS *J, const char *what) { report((jsctx *)J->user, what); }
+static void job_unhandled(JS *J, jv promise, jv reason) {
+    jv cb, r; if (js_get(J, J->keep, js_intern_cstr(J, "*unhcb*"), &cb) || !js_typeof_is_callable(cb)) return;
+    jv av[2] = { promise, reason };
+    if (js_call(J, cb, JV_UNDEF, 2, av, &r)) { report((jsctx *)J->user, "unhandledrejection"); J->exc = JV_UNDEF; }
+}
 static int jobs_pending(const jsctx *X) { const JS *J = X->J; return J->jobs && (uint32_t)J->job_head * 2 < J->jobs->alen; }
-static void run_jobs(jsctx *X) { if (X->muts.len) deliver_mutations(X); if (jobs_pending(X)) { X->J->ops = 0; X->J->halted = 0; X->J->sp = X->J->stack; js_run_jobs(X->J); X->J->exc = JV_UNDEF; X->J->sp = X->J->stack; page_mark_dirty(X->pg); if (X->muts.len) deliver_mutations(X); } }
+static void slow_note(const char *what, uint64_t t0) { static int on = -1; if (on < 0) on = getenv("PARALLAX_TIMING") != 0; if (on && plat_now_ms() - t0 >= 25) fprintf(stderr, "[js] %s %u ms\n", what, (unsigned)(plat_now_ms() - t0)); }
+static void run_jobs_impl(jsctx *X);
+static void run_jobs(jsctx *X) { uint64_t a = plat_now_ms(); run_jobs_impl(X); slow_note("promise jobs and mutation observers", a); }
+static void run_jobs_impl(jsctx *X) { if (X->muts.len) deliver_mutations(X); if (jobs_pending(X)) { X->J->ops = 0; X->J->halted = 0; X->J->sp = X->J->stack; js_run_jobs(X->J); X->J->exc = JV_UNDEF; X->J->sp = X->J->stack; page_mark_dirty(X->pg); if (X->muts.len) deliver_mutations(X); } }
 
 static jobj *event_proto(jsctx *X, const char *type) {
     JS *J = X->J; jv map, p;
@@ -297,10 +349,82 @@ void jsx_drop_attr_handler(jsctx *X, uint32_t node, const char *an) {
     if (strncasecmp(an, "on", 2) || !an[2]) return; char ev[64]; size_t i = 0; for (const char *p = an + 2; *p && i < 63; p++) ev[i++] = (char)tolower((unsigned char)*p); ev[i] = 0;
     jstr *t = js_intern_cstr(X->J, ev); jlisten *ls = (void *)X->listeners.data; for (uint32_t k = 0; k < X->listeners.len; k++) if (ls[k].node == node && ls[k].type == t && ls[k].capture == -1) { ls[k].fn = JV_UNDEF; ls[k].type = 0; }
 }
+#ifdef NODE_MODE
+#include "nodebridge.inc"
+#include "nodehost.inc"
+M(n_node_send) {
+    BEGIN; uint32_t n = 0; char *s = jsx_tostr(X, ARG(0), &n); if (!s) return js_throw(J, 1, "node bridge: out of memory");
+    s[n] = '\n'; size_t o = 0; int bad = 0;
+    while (o < n + 1) { ssize_t w = send(X->node_fd, s + o, n + 1 - o, MSG_NOSIGNAL); if (w <= 0) { bad = 1; break; } o += (size_t)w; }
+    free(s); *ret = JV_UNDEF; return bad ? js_throw(J, 1, "node bridge: node exited") : 0;
+}
+M(n_node_recv) {
+    BEGIN; *ret = JV_UNDEF;
+    for (size_t scan = 0;;) {
+        char *nl = X->node_len > scan ? memchr(X->node_buf + scan, '\n', X->node_len - scan) : 0;
+        if (nl) {
+            size_t n = (size_t)(nl - X->node_buf); jstr *t = js_str_utf8(J, X->node_buf, (uint32_t)n);
+            memmove(X->node_buf, nl + 1, X->node_len - n - 1); X->node_len -= n + 1;
+            if (t) *ret = jv_fromstr(t); return t ? 0 : js_throw(J, 1, "node bridge: out of memory");
+        }
+        scan = X->node_len;
+        if (X->node_cap - X->node_len < 65536) { size_t c = X->node_cap ? X->node_cap * 2 : 131072; char *b = realloc(X->node_buf, c); if (!b) return js_throw(J, 1, "node bridge: out of memory"); X->node_buf = b; X->node_cap = c; }
+        ssize_t r = recv(X->node_fd, X->node_buf + X->node_len, X->node_cap - X->node_len - 1, 0);
+        if (r <= 0) return 0;
+        X->node_len += (size_t)r;
+    }
+}
+M(n_node_hook) { BEGIN; jstr *k = jv_isstr(ARG(0)) ? jv_str(argv[0]) : 0; if (!k) return 0; return js_define(J, J->keep, js_intern(J, k), ARG(1), 0); }
+static void node_stop(jsctx *X) {
+    if (!X->node_pid) return;
+    close(X->node_fd); kill(X->node_pid, SIGTERM); waitpid(X->node_pid, 0, 0); X->node_pid = 0; X->node_fd = -1;
+    free(X->node_buf); X->node_buf = 0; X->node_len = X->node_cap = 0;
+}
+static jv node_hook(jsctx *X, const char *name) { jv fn = JV_UNDEF; if (!X->node_pid || js_get(X->J, X->J->keep, js_intern_cstr(X->J, name), &fn) || !js_typeof_is_callable(fn)) return JV_UNDEF; return fn; }
+static void init_node(jsctx *X) {
+    const char *e = getenv("USE_NODE_TESTING"); if (!e || strcmp(e, "1")) return;
+    int sv[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return;
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, sv[1], 0); posix_spawn_file_actions_adddup2(&fa, sv[1], 1);
+    posix_spawn_file_actions_addclose(&fa, sv[0]); posix_spawn_file_actions_addclose(&fa, sv[1]);
+    char *args[] = { "node", "-e", (char *)nodehost_js, 0 }; pid_t pid = 0;
+    int bad = posix_spawnp(&pid, "node", &fa, 0, args, environ); posix_spawn_file_actions_destroy(&fa); close(sv[1]);
+    if (bad) { close(sv[0]); fprintf(stderr, "USE_NODE_TESTING: cannot start node, using the built-in engine\n"); return; }
+    X->node_fd = sv[0]; X->node_pid = (int)pid;
+    JS *J = X->J; jobj *nat = js_obj_new(J, J->objproto, C_OBJECT); if (!nat) { node_stop(X); return; }
+    js_define_cstr(J, J->global, "__native", jv_fromobj(nat), PF_DONTENUM);
+    js_define_native(J, nat, "send", n_node_send, 1); js_define_native(J, nat, "recv", n_node_recv, 0); js_define_native(J, nat, "hook", n_node_hook, 2);
+    jv r; J->ops = 0;
+    if (js_run(J, nodebridge_js, sizeof nodebridge_js - 1, &r)) { report(X, "node bridge"); J->exc = JV_UNDEF; }
+    int ok; js_delete(J, J->global, js_intern_cstr(J, "__native"), &ok);
+    if ((node_hook(X, "*noderun*") == JV_UNDEF)) { fprintf(stderr, "USE_NODE_TESTING: node bridge failed, using the built-in engine\n"); node_stop(X); return; }
+    J->ops_limit = 0; fprintf(stderr, "USE_NODE_TESTING: page scripts run in node (pid %d)\n", X->node_pid);
+}
+static int node_eval(jsctx *X, const char *src, uint32_t len, const char *what) {
+    jv fn = node_hook(X, "*noderun*"); if (fn == JV_UNDEF) return 0;
+    JS *J = X->J; jstr *s = js_str_utf8(J, src, len), *w = jsx_s(X, what ? what : "script"); if (!s || !w) return 0;
+    jv *b = J->sp; jv a[2] = { jv_fromstr(s), jv_fromstr(w) }, r; js_push(J, a[0]); js_push(J, a[1]);
+    if (js_call(J, fn, JV_UNDEF, 2, a, &r)) { report(X, what); J->exc = JV_UNDEF; }
+    J->sp = b; return 1;
+}
+static int node_named(jsctx *X, const char *name, jv *out) {
+    jv fn = node_hook(X, "*nodename*"); if (fn == JV_UNDEF) return 0;
+    JS *J = X->J; jstr *k = jsx_s(X, name); if (!k) return 0;
+    jv *b = J->sp; jv a = jv_fromstr(k), r = JV_UNDEF, v = JV_UNDEF, len = JV_UNDEF; js_push(J, a);
+    int found = 0;
+    if (js_call(J, fn, JV_UNDEF, 1, &a, &r)) J->exc = JV_UNDEF;
+    else { js_push(J, r); found = jv_isobj(r) && !js_get(J, jv_obj(r), js_intern_cstr(J, "length"), &len) && jv_isnum(len) && jv_dbl(len) >= 1 && !js_get(J, jv_obj(r), js_intern_cstr(J, "0"), &v); }
+    J->sp = b; if (found) *out = v; return found;
+}
+#endif
 static void begin_call(jsctx *X) { X->J->ops = 0; X->J->halted = 0; X->J->exc = JV_UNDEF; }
 
 void jsx_eval(jsctx *X, const char *src, uint32_t len, const char *what) {
-    jv r; if (js_run(X->J, src, len, &r)) { report(X, what); X->J->exc = JV_UNDEF; }
+#ifdef NODE_MODE
+    if (X->node_pid && node_eval(X, src, len, what)) return;
+#endif
+    uint64_t t0 = plat_now_ms(); jv r; if (js_run(X->J, src, len, &r)) { report(X, what); X->J->exc = JV_UNDEF; }
+    if (getenv("PARALLAX_TIMING") && plat_now_ms() - t0 >= 25) fprintf(stderr, "[js] script %.60s (%u bytes) %u ms\n", what ? what : "", (unsigned)len, (unsigned)(plat_now_ms() - t0));
 }
 
 static int is_module(dom_document *d, uint32_t n) { const char *t = dom_get_attribute(d, n, "type"); return t && !strcasecmp(t, "module"); }
@@ -308,7 +432,9 @@ static void eval_module(jsctx *X, uint32_t n, const char *src, uint32_t len) {
     const char *ref = dom_get_attribute(X->d, n, "src"); strbuf u; strbuf_init(&u, MEM_NET);
     if (ref && *ref) { if (!url_resolve(page_url(X->pg), ref, &u)) strbuf_append_cstr(&u, ref); }
     else { char tmp[2200]; snprintf(tmp, sizeof tmp, "%.2100s#inline-%u", page_url(X->pg), (unsigned)n); strbuf_append_cstr(&u, tmp); }
-    if (js_run_module(X->J, src, len, strbuf_cstr(&u))) { report(X, ref && *ref ? ref : "module"); X->J->exc = JV_UNDEF; }
+    uint64_t t0 = plat_now_ms(); int mr = js_run_module(X->J, src, len, strbuf_cstr(&u));
+    if (getenv("PARALLAX_TIMING") && plat_now_ms() - t0 >= 25) fprintf(stderr, "[js] module %.60s (%u bytes) %u ms\n", strbuf_cstr(&u), (unsigned)len, (unsigned)(plat_now_ms() - t0));
+    if (mr) { report(X, ref && *ref ? ref : "module"); X->J->exc = JV_UNDEF; }
     strbuf_free(&u);
 }
 
@@ -344,7 +470,7 @@ void jsx_run_scripts(jsctx *X) {
         uint32_t n = ((uint32_t *)X->newscripts.data)[i]; if (!n) continue;
         uint32_t a = n; while (a && a != dom_document_node(X->d)) a = dom_composed_parent(X->d, a); if (!a) continue;
         const char *src = dom_get_attribute(X->d, n, "src"), *type = dom_get_attribute(X->d, n, "type");
-        int isjs = !type || !*type || strstr(type, "javascript") || strstr(type, "ecmascript") || !strcasecmp(type, "module");
+        int isjs = is_js_script(X->d, n); (void)type;
         uint32_t first = dom_first_child(X->d, n); if (!(src && *src) && !first) continue;
         ((uint32_t *)X->newscripts.data)[i] = 0; if (!isjs) continue;
         if (!(src && *src) && is_module(X->d, n)) { const char *tx = dom_node_text(X->d, first); if (tx) eval_module(X, n, tx, (uint32_t)strlen(tx)); continue; }
@@ -376,10 +502,10 @@ int jsx_tick(jsctx *X, double elapsed) {
             const char *src = dom_get_attribute(X->d, t.script, "src"); uint32_t len = 0; char *code = src && *src ? page_fetch_text(X->pg, src, &len) : 0;
             if (code) { begin_call(X); int in0 = X->in_script; uint32_t cur0 = X->cur_script; X->in_script = 1; X->cur_script = t.script; if (is_module(X->d, t.script)) eval_module(X, t.script, code, len); else jsx_eval(X, code, len, src); X->in_script = in0; X->cur_script = cur0; free(code); page_mark_dirty(X->pg); }
             fire_simple(X, t.script, code ? "load" : "error", 0, 0); did = 1; continue; }
-        if (t.xhr) { begin_call(X); X->J->sp = X->J->stack; js_push(X->J, t.fn); jsx_xhr_perform(X, jv_obj(t.fn), t.xhr, t.job); X->J->sp = X->J->stack; did = 1; continue; }
-        JS *J = X->J; begin_call(X); J->sp = J->stack; js_push(J, t.fn); if (t.code) js_push(J, jv_fromstr(t.code));
+        if (t.xhr) { uint64_t xa = plat_now_ms(); begin_call(X); X->J->sp = X->J->stack; js_push(X->J, t.fn); jsx_xhr_perform(X, jv_obj(t.fn), t.xhr, t.job); X->J->sp = X->J->stack; did = 1; slow_note("xhr/fetch completion handler", xa); continue; }
+        uint64_t ta = plat_now_ms(); JS *J = X->J; begin_call(X); J->sp = J->stack; js_push(J, t.fn); if (t.code) js_push(J, jv_fromstr(t.code));
         jv r; int e = 0; if (t.code) e = js_eval_string(J, t.code, &r, 0); else { jv self = jv_fromobj(X->window), stamp = jv_num(X->now_ms); e = js_call(J, t.fn, self, t.raf ? 1 : 0, t.raf ? &stamp : 0, &r); }
-        if (e) { report(X, "timer"); J->exc = JV_UNDEF; } J->sp = J->stack; did = 1;
+        if (e) { report(X, "timer"); J->exc = JV_UNDEF; } J->sp = J->stack; did = 1; slow_note(t.raf ? "requestAnimationFrame callback" : t.interval > 0 ? "setInterval callback" : "setTimeout callback", ta);
     }
     run_jobs(X);
     X->now_ms = target; return did;
@@ -402,15 +528,15 @@ static int scroll_args(jsctx *X, int argc, jv *argv, int by) {
     JS *J = X->J; double x = 0, y = 0;
     if (argc == 1 && jv_isobj(argv[0])) {
         jv a, b; if (js_get(J, jv_obj(argv[0]), js_intern_cstr(J, "left"), &a) || js_get(J, jv_obj(argv[0]), js_intern_cstr(J, "top"), &b)) return 1;
-        x = by ? 0 : X->scroll_x; y = by ? 0 : X->scroll_y;
+        x = by ? 0 : X->scroll_x / cs_zoom; y = by ? 0 : X->scroll_y / cs_zoom;
         if (JV_TAGOF(a) != JT_UNDEF && js_to_number(J, a, &x)) return 1;
         if (JV_TAGOF(b) != JT_UNDEF && js_to_number(J, b, &y)) return 1;
     } else if (argc >= 2) { if (js_to_number(J, argv[0], &x) || js_to_number(J, argv[1], &y)) return 1; }
     else return 0;
-    if (x != x) x = 0; if (y != y) y = 0; if (by) { x += X->scroll_x; y += X->scroll_y; }
-    int vw, vh; page_viewport(X->pg, &vw, &vh); double mx = page_doc_width(X->pg) - vw, my = page_doc_height(X->pg) - vh;
+    if (x != x) x = 0; if (y != y) y = 0; if (by) { x += X->scroll_x / cs_zoom; y += X->scroll_y / cs_zoom; }
+    int vw, vh; page_viewport(X->pg, &vw, &vh); double mx = page_doc_width_css(X->pg) - vw, my = page_doc_height_css(X->pg) - vh;
     if (mx < 0) mx = 0; if (my < 0) my = 0; if (x > mx) x = mx; if (y > my) y = my;
-    int nx = x > 0 ? (int)x : 0, ny = y > 0 ? (int)y : 0;
+    int nx = x > 0 ? (int)(x * cs_zoom) : 0, ny = y > 0 ? (int)(y * cs_zoom) : 0;
     if (nx != X->scroll_x || ny != X->scroll_y) { X->scroll_x = nx; X->scroll_y = ny; X->scroll_dirty = 1; }
     return 0;
 }
@@ -438,8 +564,8 @@ M(l_replace) { BEGIN; char *s = arg_str(X, argc, argv, 0); if (!s) return 1; req
 M(l_reload) { BEGIN; request_nav(X, page_url(X->pg), 1); return 0; }
 static int loc_get(JS *J, jobj *o, jstr *key, jv *out) {
     jsctx *X = J->user; char k[16]; uint32_t n = js_str_to_utf8(key, k, sizeof k - 1); if (n >= sizeof k) return 0; k[n] = 0; (void)o;
-    static const char *const names[] = { "href", "protocol", "host", "hostname", "port", "pathname", "search", "hash", "toString", "valueOf", 0 };
-    int w = -1; for (int i = 0; names[i]; i++) if (!strcmp(k, names[i])) w = i; if (w < 0 || w >= 8) return 0;
+    static const char *const names[] = { "href", "protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin", "toString", "valueOf", 0 };
+    int w = -1; for (int i = 0; names[i]; i++) if (!strcmp(k, names[i])) w = i; if (w < 0 || w >= 9) return 0;
     const char *full = page_url(X->pg); if (w == 0) { *out = jvs(X, full); return 1; }
     url u; url_init(&u); char b[1200]; b[0] = 0;
     if (url_parse(&u, 0, full)) {
@@ -451,6 +577,7 @@ static int loc_get(JS *J, jobj *o, jstr *key, jv *out) {
         case 5: snprintf(b, sizeof b, "%s", strbuf_cstr(&u.path)); break;
         case 6: if (u.query.len) snprintf(b, sizeof b, "?%s", strbuf_cstr(&u.query)); break;
         case 7: if (u.fragment.len) snprintf(b, sizeof b, "#%s", strbuf_cstr(&u.fragment)); break;
+        case 8: { const char *sc = strbuf_cstr(&u.scheme); if (!strcmp(sc, "http") || !strcmp(sc, "https") || !strcmp(sc, "ws") || !strcmp(sc, "wss") || !strcmp(sc, "ftp")) { if (u.has_port) snprintf(b, sizeof b, "%s://%s:%u", sc, strbuf_cstr(&u.host), (unsigned)u.port); else snprintf(b, sizeof b, "%s://%s", sc, strbuf_cstr(&u.host)); } else snprintf(b, sizeof b, "null"); break; }
         }
     }
     url_free(&u); *out = jvs(X, b); return 1;
@@ -477,7 +604,7 @@ static int win_get(JS *J, jobj *o, jstr *key, jv *out) {
     switch (i) {
     case WK_LOCATION: *out = jv_fromobj(X->location); return 1;
     case WK_IW: case WK_IH: { int w, h; page_viewport(X->pg, &w, &h); *out = jv_num(i == WK_IW ? w : h); return 1; }
-    case WK_PX: *out = jv_num(X->scroll_x); return 1; case WK_PY: *out = jv_num(X->scroll_y); return 1;
+    case WK_PX: *out = jv_num(X->scroll_x / cs_zoom); return 1; case WK_PY: *out = jv_num(X->scroll_y / cs_zoom); return 1;
     case WK_EVENT: if (!X->have_event) return 0; *out = X->cur_event; return 1;
     default: { jlisten *ls = (void *)X->listeners.data; for (uint32_t k = 0; k < X->listeners.len; k++) if (ls[k].node == 0 && ls[k].capture == -1 && ls[k].type) { char b[32]; uint32_t n = js_str_to_utf8(ls[k].type, b, sizeof b - 1); if (n < sizeof b) { b[n] = 0; if (!strcmp(b, win_names[i] + 2)) { *out = ls[k].fn; return 1; } } } return 0; }
     }
@@ -536,25 +663,47 @@ void jsx_init_window(jsctx *X) {
 
 static int named(JS *J, jstr *name, jv *out) {
     char k[96]; uint32_t n = js_str_to_utf8(name, k, sizeof k - 1); if (!n || n >= sizeof k - 1) return 0; k[n] = 0;
-    return jsx_named(J->user, k, out);
+    if (jsx_named(J->user, k, out)) return 1;
+#ifdef NODE_MODE
+    if (((jsctx *)J->user)->node_pid) return node_named(J->user, k, out);
+#endif
+    return 0;
 }
 static int breathe(JS *J) { return page_busy(((jsctx *)J->user)->pg); }
+static void mark_chain(jobj *o) { for (; o && !(o->oflags & OF_BUILTIN); o = o->proto) o->oflags |= OF_BUILTIN; }
+static void mark_builtins(jsctx *X) {
+    JS *J = X->J; jobj *gl = J->global;
+    for (uint32_t i = 0; i < gl->np; i++) {
+        jv v = gl->props[i].val; if ((gl->props[i].flags & PF_ACCESSOR) || !jv_isobj(v)) continue;
+        jobj *f = jv_obj(v); prop *p = js_find_own(f, J->a_prototype);
+        if (p && !(p->flags & PF_ACCESSOR) && jv_isobj(p->val)) mark_chain(jv_obj(p->val));
+    }
+    jobj *own[] = { X->proto_node, X->proto_list, X->proto_style, X->proto_event, X->proto_xhr, X->proto_tokens, X->proto_storage, X->proto_canvas2d, gl->proto };
+    for (size_t i = 0; i < sizeof own / sizeof *own; i++) mark_chain(own[i]);
+    X->builtins_marked = 1;
+}
 jsctx *jsx_new(page *p) {
     jsctx *X = calloc(1, sizeof *X); if (!X) return 0; X->pg = p; X->d = page_dom(p); X->J = js_new(); if (!X->J) { free(X); return 0; }
-    X->J->load_module = load_module; X->J->error_hook = job_error;
+    X->J->load_module = load_module; X->J->error_hook = job_error; X->J->unhandled_hook = job_unhandled;
     JS *J = X->J; J->user = X; J->ops_limit = page_ops_limit(p); J->breathe = breathe; J->named = named; X->cur_event = JV_UNDEF;
     vec_init(&X->listeners, MEM_JS); vec_init(&X->timers, MEM_JS); vec_init(&X->newscripts, MEM_JS); vec_init(&X->files, MEM_JS); vec_init(&X->origs, MEM_JS); strbuf_init(&X->wbuf, MEM_JS);
     X->proto_event = plain(X); fn(X, X->proto_event, "preventDefault", ev_preventDefault, 0); fn(X, X->proto_event, "stopPropagation", ev_stopPropagation, 0); fn(X, X->proto_event, "stopImmediatePropagation", ev_stopImmediate, 0); fn(X, X->proto_event, "initEvent", ev_initEvent, 3);
     vec_init(&X->muts, MEM_JS); vec_init(&X->named, MEM_JS); vec_init(&X->unrefl, MEM_JS);
-    jsx_init_window(X); jsx_init_dom(X); init_webapi(X);
+    jsx_init_window(X); jsx_init_dom(X); init_webapi(X); mark_builtins(X);
+#ifdef NODE_MODE
+    init_node(X);
+#endif
     return X;
 }
 typedef struct { uint32_t node; uint8_t has_value, checked, selected, is_text; char *value; } jorig_free;
-void jsx_free(jsctx *X) { if (X) free(X->focus_val);
+void jsx_free(jsctx *X) { if (X) for (int i = 0; i < 4; i++) if (X->lc[i].used) vec_free(&X->lc[i].v, sizeof(uint32_t)); if (X) free(X->focus_val);
     if (!X) return;
+#ifdef NODE_MODE
+    node_stop(X);
+#endif
     jorig_free *o = (void *)X->origs.data; for (uint32_t i = 0; i < X->origs.len; i++) free(o[i].value);
     for (uint32_t i = 0; i < X->timers.len; i++) { jtimer *t = (jtimer *)X->timers.data + i; if (!t->dead && t->job) page_xhr_drop(t->job); }
-    X->J->mark_hook = 0; if (X->d) X->d->mutated = 0; vec_free(&X->muts, sizeof(jmut)); vec_free(&X->named, 4); vec_free(&X->unrefl, 24); js_free(X->J);
+    X->J->mark_hook = 0; if (X->d) X->d->mutated = 0; vec_free(&X->muts, sizeof(jmut)); vec_free(&X->named, 4); vec_free(&X->unrefl, sizeof(jsx_unrefl)); js_free(X->J);
     vec_free(&X->listeners, sizeof(jlisten)); vec_free(&X->timers, sizeof(jtimer)); vec_free(&X->newscripts, 4); jsx_files_free(X); vec_free(&X->origs, sizeof(jorig_free)); strbuf_free(&X->wbuf);
     free(X->wrap); free(X->atoms); free(X->hash); free(X);
 }
@@ -568,8 +717,8 @@ static int is_js_script(dom_document *d, uint32_t n) {
     const char *t = dom_get_attribute(d, n, "type"), *l = dom_get_attribute(d, n, "language");
     if (dom_get_attribute(d, n, "nomodule")) return 0;
     if (t && !strcasecmp(t, "module")) return 1;
-    if (t && *t) return !strcasecmp(t, "text/javascript") || !strcasecmp(t, "application/javascript") || !strcasecmp(t, "application/x-javascript") || !strcasecmp(t, "text/ecmascript") || !strcasecmp(t, "text/jscript");
-    if (l && *l) return !strncasecmp(l, "javascript", 10) || !strncasecmp(l, "jscript", 7) || !strcasecmp(l, "ecmascript") || !strcasecmp(l, "livescript");
+    if (t && *t) return js_mime(t, 1);
+    if (l && *l) { char b[64]; if (strlen(l) + 6 >= sizeof b) return 0; snprintf(b, sizeof b, "text/%s", l); return js_mime(b, 0); }
     return 1;
 }
 static void exec_script(jsctx *X, uint32_t n) {
@@ -654,11 +803,12 @@ int jsx_dispatch(jsctx *X, uint32_t node, const char *type, double x, double y, 
     jobj *e = jsx_make_event(X, type, bubbles, 1); if (!e) return 1;
     jv *sp0 = J->sp; js_push(J, jv_fromobj(e)); begin_call(X);
     static const char *const nm[] = { "clientX", "clientY", "pageX", "pageY", "screenX", "screenY", "button", "which", "keyCode", "charCode" };
-    double vals[] = { x, y, x + X->scroll_x, y + X->scroll_y, x, y, button, button + 1, key, key };
+    double vals[] = { x / cs_zoom, y / cs_zoom, (x + X->scroll_x) / cs_zoom, (y + X->scroll_y) / cs_zoom, x / cs_zoom, y / cs_zoom, button, button + 1, key, key };
     int iskey = !strncmp(type, "key", 3); if (iskey) { vals[7] = key; if (strcmp(type, "keypress")) vals[9] = 0; set_key_names(X, e, type, key); }
     if (isclick || !strcmp(type, "dblclick") || !strcmp(type, "mousedown") || !strcmp(type, "mouseup")) js_define_cstr(J, e, "detail", jv_num(!strcmp(type, "dblclick") ? 2 : 1), 0);
     if (!strcmp(type, "mousedown")) js_define_cstr(J, e, "buttons", jv_num(button == 2 ? 2 : button == 1 ? 4 : 1), 0);
     for (int i = 0; i < 10; i++) js_define_cstr(J, e, nm[i], jv_num(vals[i]), 0);
+    js_define_cstr(J, e, "isTrusted", JV_TRUE, PF_RO);
     js_define_cstr(J, e, "shiftKey", jv_bool(mods & 1), 0); js_define_cstr(J, e, "ctrlKey", jv_bool(mods & 2), 0); js_define_cstr(J, e, "altKey", jv_bool(mods & 4), 0); js_define_cstr(J, e, "metaKey", JV_FALSE, 0); js_define_cstr(J, e, "relatedTarget", JV_NULL, 0);
     int ok = jsx_dispatch_event_obj(X, node, e); J->sp = sp0;
     if (!isclick || !node) return ok;
